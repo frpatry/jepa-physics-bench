@@ -606,6 +606,10 @@ def main():
     p.add_argument("--push_play", type=float, default=0.0, help="JEU DE POUSSÉE (17 nov. 2026, av_world0 push) : presque rien ne bouge sans lui ; quand il SENT un contact il pousse 8–16 images ; vitesses lentes comme rapides ; main qui démarre parfois contre un objet"); p.add_argument("--oi_sens_ramp", type=int, default=0, help="montée douce du poids des sens imaginés sur ce nombre de pas (15 nov. 2026 : lancés d'un coup à 80k, l'objet poussé imaginé est retombé de 32 % à 12 % en 5000 pas)")
     p.add_argument("--oi_sens_w", type=float, default=1.0); p.add_argument("--oi_nce", type=float, default=0.5, help="perte de contraste latente sur les sens imaginés (pilote 2 : 0.83 → 0.97)")
     p.add_argument("--oi_eye", type=int, default=0, help="0 = l'imagination lit l'œil-CIBLE (aucun gradient vers l'œil, comme les pilotes) ; 1 = elle lit l'œil EN LIGNE (l'œil apprend aussi à être imaginable)")
+    p.add_argument("--oi_past", type=int, default=0, help="1 = le PRÉSENT de l'imagination est calculé COMME AU JEU (28 nov. 2026, av_gest_diag) : œil-cible qui n'a vu que le passé "
+                   "(vue : images ≤ t seulement, comme av_plan0 imag_cost ; sens : jetons ≤ t). Avant : œil-cible sur TOUTE la séquence, futur compris — direction de l'objet poussé "
+                   "+0.61 ainsi, +0.24 dans les conditions du jeu. Les cibles (images suivantes) restent celles de l'œil-cible complet.")
+    p.add_argument("--oi_restart", type=int, default=0, help="pas où le taux de l'imagination par objet REPART (montée sur 500 pas puis cosinus jusqu'à --total) : prolongation au-delà de la fin prévue")
     p.add_argument("--oi_eval", type=int, default=1000, help="scènes de l'examen de l'imagination par objet")
     p.add_argument("--gate", type=int, default=0, help="1 = ARRÊT (avec sauvegarde) en fin d'étape si le critère de l'étape n'est pas atteint (sinon il est seulement affiché)")
     p.add_argument("--scale1_share", type=float, default=0.0, help="part des lots de jeu avec des objets de taille 1 (le reste : --obj_scale) — la tâche Push-T garde un T de taille 1")
@@ -768,7 +772,9 @@ def main():
         for g in opt.param_groups:
             g["lr"] = a.lr * lr_f
             if g.get("oi"):                                          # IMAGINATION PAR OBJET : montée sur 500 pas à partir de --oi_from, puis cosinus jusqu'à la fin
-                ko_ = it - a.oi_from; g["lr"] = a.oi_lr * min(1.0, ko_ / 500) * (0.05 + 0.95 * (1 + math.cos(math.pi * ko_ / max(1, a.total - a.oi_from))) / 2) if ko_ > 0 else 0.0; continue
+                ko_ = it - a.oi_from; g["lr"] = a.oi_lr * min(1.0, ko_ / 500) * (0.05 + 0.95 * (1 + math.cos(math.pi * ko_ / max(1, a.total - a.oi_from))) / 2) if ko_ > 0 else 0.0
+                if a.oi_restart and it > a.oi_restart: kr_ = it - a.oi_restart; g["lr"] = a.oi_lr * min(1.0, kr_ / 500) * (0.05 + 0.95 * (1 + math.cos(math.pi * kr_ / max(1, a.total - a.oi_restart))) / 2)
+                continue
             if g.get("goal"):                                        # tête GESTES MANQUANTS : même forme de cycle, sans le --lr_peak de la relance
                 if a.lr_restart and it > a.lr_restart:
                     u_ = (it - a.lr_restart) / max(1, a.total - a.lr_restart)
@@ -977,8 +983,15 @@ def main():
                     ci_o = torch.from_numpy(np.where(fr_np <= t_o)[0]).to(dev).expand(B, -1)
                     with torch.autocast("cuda", dtype=ADT, enabled=AMP_ON): zo_ = m.enc(_gather(tok, ci_o), ci_o)
                     Z0 = F.layer_norm(zo_[:, (ci_o[0] >= t_o * npf) & (ci_o[0] < (t_o + 1) * npf)].float(), (a.d,))
+                S0 = Zs[:, :, t_o]
+                if a.oi_past:                                            # le PRÉSENT COMME AU JEU : l'œil-cible n'a vu que le passé (sans gradient ; les cibles restent celles de l'œil complet)
+                    with torch.no_grad(), torch.autocast("cuda", dtype=ADT, enabled=AMP_ON):
+                        vi_o = torch.arange((t_o + 1) * npf, device=dev).expand(B, -1)
+                        Z0 = F.layer_norm(tgt(tok[:, :(t_o + 1) * npf], vi_o)[:, -npf:].float(), (a.d,))
+                        ci_p = torch.from_numpy(np.where(fr_np <= t_o)[0]).to(dev); zp_ = F.layer_norm(tgt(tok[:, ci_p], ci_p.expand(B, -1)).float(), (a.d,))
+                        S0 = torch.stack([zp_[:, int((ci_p == nv + j_ * T + t_o).nonzero()[0, 0])] for j_ in range(3)], 1)
                 sens_on = it > a.oi_sens_from
-                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=Zs[:, :, t_o] if sens_on else None)
+                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None)
                 ol = sum(F.smooth_l1_loss(q, Zv[:, t_o + j + 1], beta=0.1) for j, q in enumerate(pl_)) / k_o + a.oi_still * f_o.abs().mean() / k_o
                 oi_c = [float(F.smooth_l1_loss(pl_[-1].detach(), Zv[:, t_o + k_o], beta=0.1)), float(F.smooth_l1_loss(Zv[:, t_o], Zv[:, t_o + k_o], beta=0.1)), float(f_o.detach().norm(dim=-1).mean()) * a.P, float(km), float("nan")]
                 if sens_on:

@@ -141,6 +141,7 @@ def main():
     p.add_argument("--calm", type=float, default=0.3, help="« calme » du monde (fin de l'étape 0e de run_bebe4.sh : 0.3)"); p.add_argument("--plan_seg", type=int, default=2)
     p.add_argument("--vue", type=str, default="les2", choices=["passe", "tout", "les2"], help="passe = présent donné comme au planificateur (images ≤ t) ; tout = comme l'examen (œil-cible sur toute la séquence)")
     p.add_argument("--max_tries", type=int, default=60, help="scènes tirées au plus = max_tries × n"); p.add_argument("--bs", type=int, default=100); p.add_argument("--seed", type=int, default=910_000)
+    p.add_argument("--sens", type=str, default="futur_vide", choices=["futur_vide", "passe"], help="vue « passe » : sens du présent lus sur le lot au futur vide (planificateur actuel) ou sur les jetons ≤ t seulement (entraînement --oi_past 1)")
     p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t0 = time.time(); log = lambda s_: print(s_, flush=True)
     fs = sorted(glob.glob(a.ckpt, recursive=True)) or [a.ckpt]; CK = {f: torch.load(f, map_location="cpu", weights_only=False) for f in fs}; fck = max(CK, key=lambda f_: int(CK[f_]["state"]["it"])); ck = CK[fck]; del CK
@@ -166,7 +167,12 @@ def main():
     @torch.no_grad()
     def present(b):                              # comme le PLANIFICATEUR (av_plan0 imag_cost) : cases de l'image t vues SANS le futur ; sens du présent lus sur le lot « futur vide »
         tok, _ = to_tok0(b, st, v, P_, dev); B = len(tok); vi = torch.arange((t + 1) * npf, device=dev).expand(B, -1)
-        zt = LN(tgt(tok[:, :(t + 1) * npf], vi))[:, -npf:]; zf = LN(tgt(tok, torch.arange(tok.size(1), device=dev).expand(B, -1)))
+        zt = LN(tgt(tok[:, :(t + 1) * npf], vi))[:, -npf:]
+        if a.sens == "passe":                    # sens du présent lus par l'œil-cible sur les jetons ≤ t (comme l'entraînement --oi_past 1)
+            ci = torch.cat([torch.arange((t + 1) * npf), nv + torch.arange(t + 1), nv + T + torch.arange(t + 1), nv + 2 * T + torch.arange(t + 1)]).to(dev)
+            zp = LN(tgt(tok[:, ci], ci.expand(B, -1))); q = (t + 1) * npf
+            return zt, torch.stack([zp[:, q + t], zp[:, q + (t + 1) + t], zp[:, q + 2 * (t + 1) + t]], 1)
+        zf = LN(tgt(tok, torch.arange(tok.size(1), device=dev).expand(B, -1)))
         return zt, torch.stack([zf[:, nv + t], zf[:, nv + T + t], zf[:, nv + 2 * T + t]], 1)
 
     avg = lambda x, M: (x * M.unsqueeze(-1)).sum(1) / M.sum(1, keepdim=True).clamp_min(1) if x.dim() == 3 else (x * M).sum(1) / M.sum(1).clamp_min(1)
