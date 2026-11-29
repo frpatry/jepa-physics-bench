@@ -22,8 +22,11 @@ from av_judge import auc
 
 
 class ObjImag(nn.Module):
-    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0):
-        super().__init__(); s.nP, s.npf, s.beta, s.gate, s.audio, s.senses = nP, nP * nP, beta, gate, audio, senses
+    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0):
+        super().__init__(); s.nP, s.npf, s.beta, s.gate, s.audio, s.senses, s.v2 = nP, nP * nP, beta, gate, audio, senses, v2; s.last_gate = None
+        if v2:      # 29 nov. 2026 (accord user ; idées : latent / diffusion / modality forcing) — (1) BROUILLON : avant de déplacer, il DÉCIDE par groupe « bouge / ne bouge pas »
+            s.mvh = nn.Linear(h, 1); nn.init.zeros_(s.mvh.weight); nn.init.constant_(s.mvh.bias, 3.0)   # (seuil franc : une chose dite immobile est recopiée telle quelle ; départ : tout peut bouger = comme avant)
+            s.lvl = nn.Linear(4, h, bias=False); nn.init.zeros_(s.lvl.weight)   # (2–3) il reçoit le NIVEAU DE FIABILITÉ de ce qu'il lit : scène, ouïe, toucher, bras (0 = net ; départ : sans effet)
         if senses:                                                      # TOUS LES SENS (bébé v2, étape 6 ; 14 nov. 2026) : à chaque pas il imagine ce qu'il va ENTENDRE, SENTIR (toucher) et son BRAS,
             s.sens_in = nn.Linear(3 * d, h); nn.init.zeros_(s.sens_in.weight); nn.init.zeros_(s.sens_in.bias)   # à partir de la MÊME scène imaginée (pas d'une imagination à part) ; il reçoit
             s.sens_q = nn.Parameter(torch.randn(3, h) * 0.02)                                                      # ce qu'il vient d'entendre / sentir (vrai au 1er pas, imaginé ensuite) ;
@@ -66,21 +69,29 @@ class ObjImag(nn.Module):
         return (num + 0.05 * fill) / (den.unsqueeze(-1) + 0.05) + s.clock[t + k], f, o
 
 
-def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None):
+def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noise=None):
     """PAS À PAS (principe du user : un geste, une image) : k pas d'UNE image, chacun avec SON geste. Les cases de la dernière image vue sont des « grains » qui gardent
     leur contenu (dé-daté, lissé une fois) et dont la POSITION avance à chaque pas (pas de flou qui s'accumule) ; à chaque pas le module regarde la scène qu'il vient
     d'imaginer, propose un déplacement (moyenné par groupe), et la main sentie est mise à jour avec le geste. -> [latents imaginés de t+1 .. t+k], déplacement total, « chose »."""
     B, n, d = Zt.shape; dev = Zt.device; C = Zt - s.clock[t]
     C = F.conv2d(C.transpose(1, 2).reshape(B * d, 1, s.nP, s.nP), s.smooth[None, None], padding=1).reshape(B, d, n).transpose(1, 2) * s.gain
     u = F.normalize(s.proj(Zt), dim=-1); A = torch.softmax(s.ps.exp() * (u @ u.transpose(1, 2)), -1); k1 = torch.ones(B, dtype=torch.long, device=dev)
-    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []
+    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []; MV = []   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
     for j in range(1, k + 1):
         g = cmd[:, t + j]
         if j > 1: gp = cmd[:, t + j - 1]; pr = torch.cat([pr[:, :2] + 0.1 * gp, gp], -1)                # main SENTIE mise à jour par le geste déjà fait (pas de proprioception du futur)
         cd = torch.cat([g, g, pr, tch[:, t] if j == 1 else torch.zeros_like(tch[:, t])], -1)
-        x = s.inp(Zc) + s.pos + s.cond(cd).unsqueeze(1) + s.kemb(k1).unsqueeze(1)
+        Zin, sin_ = Zc, sens
+        if s.v2 and noise is not None:                                   # FIABILITÉ VARIABLE : ce qu'il LIT est plus ou moins net, niveau tiré à part pour la scène et pour chaque sens ;
+            lv = torch.zeros(B, 4, device=dev)                           # (le contenu transporté et les cibles ne sont pas touchés ; un sens absent vaut zéro, niveau 1)
+            lv[:, 0] = torch.rand(B, device=dev) * noise[0] * (torch.rand(B, device=dev) < 0.5); Zin = Zc + lv[:, 0, None, None] * torch.randn_like(Zc)
+            if s.senses and sens is not None:
+                ls_ = torch.rand(B, 3, device=dev) * noise[1] * (torch.rand(B, 3, device=dev) < 0.5); dr_ = torch.rand(B, 3, device=dev) < noise[2]
+                sin_ = torch.where(dr_.unsqueeze(-1), torch.zeros_like(sens), sens + ls_.unsqueeze(-1) * torch.randn_like(sens)); lv[:, 1:] = torch.where(dr_, torch.ones_like(ls_), ls_)
+        x = s.inp(Zin) + s.pos + s.cond(cd).unsqueeze(1) + s.kemb(k1).unsqueeze(1)
+        if s.v2 and noise is not None: x = x + s.lvl(lv).unsqueeze(1)
         if s.audio and aud is not None: x = x + s.aud_in(aud).unsqueeze(1)                              # ce qu'il vient d'ENTENDRE (vrai au 1er pas, imaginé ensuite)
-        if s.senses and sens is not None: x = x + s.sens_in(sens.flatten(1)).unsqueeze(1)                 # ce qu'il vient d'entendre, de sentir, son bras (B, 3, d)
+        if s.senses and sin_ is not None: x = x + s.sens_in(sin_.flatten(1)).unsqueeze(1)                 # ce qu'il vient d'entendre, de sentir, son bras (B, 3, d)
         hf = s.tr(x)
         if s.senses:
             aw = torch.softmax(hf @ s.sens_q.t() / math.sqrt(hf.size(-1)), 1); pool = torch.einsum("bns,bnh->bsh", aw, hf); hm = hf.mean(1)
@@ -89,8 +100,13 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None):
         if o is None: o = torch.sigmoid(s.objh(hf)).squeeze(-1); w = torch.exp(s.beta * o); bgw = (1 - o).unsqueeze(-1); fill = (bgw * C).sum(1, keepdim=True) / bgw.sum(1, keepdim=True).clamp_min(1e-3) + s.fill
         if not zero_flow:
             rg = s.flow(hf).transpose(1, 2).reshape(B, 2, s.nP, s.nP); gq = ((P + 0.5) / s.nP * 2 - 1).unsqueeze(2)       # déplacement proposé, lu LÀ OÙ SONT les grains
-            P = P + A @ F.grid_sample(rg, gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
+            dP = A @ F.grid_sample(rg, gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
+            if s.v2:                                                     # BROUILLON : « ce groupe bouge-t-il ? » lu là où sont les grains, moyenné par groupe, tranché à 0.5
+                mg = torch.sigmoid(A @ F.grid_sample(s.mvh(hf).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2))
+                dP = dP * ((mg > 0.5).to(mg.dtype) + mg - mg.detach()); MV.append(mg.squeeze(-1))   # (le gradient passe par la valeur douce)
+            P = P + dP
         num, den = s.splat(C, P - s.xy[None], w); Zc = (num + 0.05 * fill) / (den.unsqueeze(-1) + 0.05) + s.clock[t + j]; preds.append(Zc)
+    s.last_gate = torch.stack(MV, 1) if MV else None                   # (B, k, npf) « bouge » par pas et par grain (pour la perte de sobriété et les mesures)
     return preds, P - s.xy[None], o, (AF, AB, SN)
 ObjImag.roll = _roll
 

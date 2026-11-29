@@ -264,7 +264,7 @@ class Baby0(nn.Module):
     def __init__(s, din, nv, npf, d, nl, nh, pl, sep, inv_head="attn", resid=False, std_tgt=False, split=False, levels=0, regs=0, reg_frame=False, causal=False, goal_k=0, mv=0, co=0, fl=0, oi=0):
         super().__init__(); s.mv = bool(mv); s.nv = nv
         if oi:                                                         # BÉBÉ v2 (14 nov. 2026) : l'IMAGINATION PAR OBJET, PAS À PAS, À TOUS LES SENS fait partie du bébé (un seul modèle)
-            from av_objimag import ObjImag; s.oi = ObjImag(d, int(round(npf ** 0.5)), T, senses=1)
+            from av_objimag import ObjImag; s.oi = ObjImag(d, int(round(npf ** 0.5)), T, senses=1, v2=int(oi >= 2))   # oi = 2 : brouillon « bouge / ne bouge pas » + niveaux de fiabilité
         if fl: s.fl_head = FlowHead(d)                                # OÙ ÇA VA (--flow_w) : le déplacement par case relu dans les latents
         if co:                                                         # MOUVEMENT COMMUN (--comove_w) : projection où deux cases du MÊME objet se ressemblent
             s.co_proj = nn.Linear(d, 64); s.co_s = nn.Parameter(torch.tensor(math.log(5.0))); s.co_b = nn.Parameter(torch.zeros(()))
@@ -606,6 +606,11 @@ def main():
     p.add_argument("--push_play", type=float, default=0.0, help="JEU DE POUSSÉE (17 nov. 2026, av_world0 push) : presque rien ne bouge sans lui ; quand il SENT un contact il pousse 8–16 images ; vitesses lentes comme rapides ; main qui démarre parfois contre un objet"); p.add_argument("--oi_sens_ramp", type=int, default=0, help="montée douce du poids des sens imaginés sur ce nombre de pas (15 nov. 2026 : lancés d'un coup à 80k, l'objet poussé imaginé est retombé de 32 % à 12 % en 5000 pas)")
     p.add_argument("--oi_sens_w", type=float, default=1.0); p.add_argument("--oi_nce", type=float, default=0.5, help="perte de contraste latente sur les sens imaginés (pilote 2 : 0.83 → 0.97)")
     p.add_argument("--oi_eye", type=int, default=0, help="0 = l'imagination lit l'œil-CIBLE (aucun gradient vers l'œil, comme les pilotes) ; 1 = elle lit l'œil EN LIGNE (l'œil apprend aussi à être imaginable)")
+    p.add_argument("--oi_v2", type=int, default=0, help="1 = imagination par objet v2 (29 nov. 2026) : BROUILLON « bouge / ne bouge pas » par groupe (seuil franc) + NIVEAUX DE FIABILITÉ en entrée. Une sauvegarde v1 se reprend (têtes neuves, sans effet au départ).")
+    p.add_argument("--oi_move_w", type=float, default=0.01, help="sobriété du brouillon : coût de dire « bouge » (vise la dérive des objets non touchés sans rogner l'amplitude des poussées)")
+    p.add_argument("--oi_noise", type=float, default=0.0, help="FIABILITÉ VARIABLE : bruit maximal de la SCÈNE lue à chaque pas imaginé (tiré par pas, une fois sur deux nul ; latents normés)")
+    p.add_argument("--oi_sens_noise", type=float, default=0.0, help="idem pour chaque SENS, tiré à part"); p.add_argument("--oi_sens_drop", type=float, default=0.0, help="part de sens ABSENTS (zéro, niveau 1), tirée par sens et par pas")
+    p.add_argument("--vary_play", type=float, default=0.0, help="JEU PLUS VARIÉ (av_world0 vary) : part de segments façon planificateur et de poussées courtes et vives")
     p.add_argument("--oi_past", type=int, default=0, help="1 = le PRÉSENT de l'imagination est calculé COMME AU JEU (28 nov. 2026, av_gest_diag) : œil-cible qui n'a vu que le passé "
                    "(vue : images ≤ t seulement, comme av_plan0 imag_cost ; sens : jetons ≤ t). Avant : œil-cible sur TOUTE la séquence, futur compris — direction de l'objet poussé "
                    "+0.61 ainsi, +0.24 dans les conditions du jeu. Les cibles (images suivantes) restent celles de l'œil-cible complet.")
@@ -664,7 +669,7 @@ def main():
     def stage_of(it):
         j = min(int(np.searchsorted(starts, it - 1, side="right")) - 1, 4)          # pas 1..budget -> 0a, etc.
         f = (it - 1 - starts[j]) / bud[j] if j < 4 else 0.0; return ORDER[j], min(f, 1.0)
-    wkw = dict(p_obj=a.p_obj, mob_size=a.mob_size, p_parent=a.parent, **({"blind": True} if a.blind else {}), **({"circ": a.circ} if a.circ > 0 else {}), **({"pause": False} if a.no_pause else {}), **({"echo": a.echo} if a.echo > 0 else {}), **({"damp": a.damp} if a.damp > 0 else {}), **({"shape_phys": True} if a.shape_phys else {}), **({"obj_scale": a.obj_scale} if a.obj_scale != 1.0 else {}), **({"push": a.push_play} if a.push_play > 0 else {}), **({"nohand": True} if (a.goal_w > 0 and a.goal_nohand) or a.hand_hidden > 0 else {}))
+    wkw = dict(p_obj=a.p_obj, mob_size=a.mob_size, p_parent=a.parent, **({"blind": True} if a.blind else {}), **({"circ": a.circ} if a.circ > 0 else {}), **({"pause": False} if a.no_pause else {}), **({"echo": a.echo} if a.echo > 0 else {}), **({"damp": a.damp} if a.damp > 0 else {}), **({"shape_phys": True} if a.shape_phys else {}), **({"obj_scale": a.obj_scale} if a.obj_scale != 1.0 else {}), **({"push": a.push_play} if a.push_play > 0 else {}), **({"vary": a.vary_play} if a.vary_play > 0 else {}), **({"nohand": True} if (a.goal_w > 0 and a.goal_nohand) or a.hand_hidden > 0 else {}))
     if a.p_auto >= 0: wkw["p_auto"] = a.p_auto
     ws = to_np([gen_world0(300, s_, T, H, seed=99 + j, **wkw) for j, s_ in enumerate(ORDER)])          # normalisation des sens
     A0 = stereo(torch.from_numpy(ws["A"]).float()).reshape(-1, T, 4 * NB)
@@ -674,7 +679,7 @@ def main():
           f"| commande -> prédicteur seulement | étapes {dict(zip(ORDER, list(starts)))}", flush=True)
     probes = build_probes(a, nv, npf, dev)
     print(f"sonde PIXELS bruts (repère) : main {probes['pix'][0]:.1f} %, objet {probes['pix'][1]:.1f} % de la largeur ({time.time() - t0:.0f}s)", flush=True)
-    torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0)).to(dev)
+    torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0) * (2 if a.oi_v2 else 1)).to(dev)
     tgt = copy.deepcopy(m.enc).eval()
     for p_ in tgt.parameters(): p_.requires_grad_(False)
     if a.freeze_eye:
@@ -683,14 +688,15 @@ def main():
     mparams = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith("mv_")]         # SENS DU MOUVEMENT (neuf) : même taux que la tête neuve
     cparams = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith("co_")]         # MOUVEMENT COMMUN (neuf) : groupe à part, ajouté en dernier
     fparams = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith("fl_")]         # OÙ ÇA VA (neuf) : groupe à part, ajouté après
-    oparams = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith("oi.")]         # IMAGINATION PAR OBJET (bébé v2) : son propre taux, son propre calendrier
+    oparams = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith("oi.") and not n_.startswith(("oi.mvh.", "oi.lvl."))]; o2params = [q for n_, q in m.named_parameters() if q.requires_grad and n_.startswith(("oi.mvh.", "oi.lvl."))]         # IMAGINATION PAR OBJET (bébé v2) : son propre taux, son propre calendrier
     opt = torch.optim.AdamW([{"params": [q for n_, q in m.named_parameters() if q.requires_grad and not n_.startswith(("goal.", "mv_", "co_", "fl_", "oi."))]}]
                             + ([{"params": gparams, "goal": True}] if gparams else []) + ([{"params": mparams, "goal": True}] if mparams else [])
                             + ([{"params": cparams, "goal": True}] if cparams else []) + ([{"params": fparams, "goal": True}] if fparams else [])
-                            + ([{"params": oparams, "oi": True, "weight_decay": 0.01}] if oparams else []), a.lr, weight_decay=0.05)
+                            + ([{"params": oparams, "oi": True, "weight_decay": 0.01}] if oparams else [])
+                            + ([{"params": o2params, "oi": True, "weight_decay": 0.0}] if o2params else []), a.lr, weight_decay=0.05)   # (têtes v2 : groupe à part, en dernier — absent d'un optimiseur v1 repris)
     cfg = dict(P=a.P, d=a.d, nl=a.nl, nh=a.nh, pred_layers=a.pred_layers, sep=a.sep, din=din, budgets=bud, world="av_world0", inv_head=a.inv_head,
                resid=a.resid, std_tgt=a.std_tgt, wkw=wkw, T=T, blocks=a.blocks, surprise_w=a.surprise_w, split=a.split, freeze_eye=a.freeze_eye, ctx_w=a.ctx_w, motion_w=a.motion_w, ctx_on=a.ctx_on, levels=a.levels, low_w=a.low_w, regs=a.regs, reg_frame=a.reg_frame, causal=a.causal, fut_share=a.fut_share, touch_share=a.touch_share, blind=a.blind, curious=a.curious, goal_k=a.goal_k if a.goal_w > 0 else 0, goal_nohand=a.goal_nohand, mv=int(a.move_w > 0), mv_thr=a.move_thr, mv_pos=a.move_pos, co=int(a.comove_w > 0))
-    cfg["fl"] = int(a.flow_w > 0); cfg["hand_hidden"] = a.hand_hidden; cfg["scale1_share"] = a.scale1_share; cfg["oi"] = int(a.oi_w > 0); cfg["womb"] = a.womb
+    cfg["fl"] = int(a.flow_w > 0); cfg["hand_hidden"] = a.hand_hidden; cfg["scale1_share"] = a.scale1_share; cfg["oi"] = int(a.oi_w > 0) * (2 if a.oi_v2 else 1); cfg["womb"] = a.womb
     state = dict(it=0, hist=[], exams=[])
     fresh_opt = False
     if os.path.exists(a.ckpt):
@@ -991,8 +997,9 @@ def main():
                         ci_p = torch.from_numpy(np.where(fr_np <= t_o)[0]).to(dev); zp_ = F.layer_norm(tgt(tok[:, ci_p], ci_p.expand(B, -1)).float(), (a.d,))
                         S0 = torch.stack([zp_[:, int((ci_p == nv + j_ * T + t_o).nonzero()[0, 0])] for j_ in range(3)], 1)
                 sens_on = it > a.oi_sens_from
-                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None)
+                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None, noise=(a.oi_noise, a.oi_sens_noise, a.oi_sens_drop) if a.oi_v2 and (a.oi_noise > 0 or a.oi_sens_noise > 0 or a.oi_sens_drop > 0) else None)
                 ol = sum(F.smooth_l1_loss(q, Zv[:, t_o + j + 1], beta=0.1) for j, q in enumerate(pl_)) / k_o + a.oi_still * f_o.abs().mean() / k_o
+                if a.oi_v2 and m.oi.last_gate is not None: ol = ol + a.oi_move_w * m.oi.last_gate.float().mean()
                 oi_c = [float(F.smooth_l1_loss(pl_[-1].detach(), Zv[:, t_o + k_o], beta=0.1)), float(F.smooth_l1_loss(Zv[:, t_o], Zv[:, t_o + k_o], beta=0.1)), float(f_o.detach().norm(dim=-1).mean()) * a.P, float(km), float("nan")]
                 if sens_on:
                     rs_w = min(1.0, (it - a.oi_sens_from) / a.oi_sens_ramp) if a.oi_sens_ramp > 0 else 1.0
