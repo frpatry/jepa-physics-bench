@@ -281,6 +281,8 @@ def main():
                    "de « l'imagination est mauvaise » (avec --goal_img ou --judge)")
     p.add_argument("--task_scale", type=float, default=1.0, help="taille des objets de la TÂCHE × task_scale (0 = celle du monde vécu, --obj_scale de l'entraînement) ; "
                    "constat du 13 nov. 2026 : les tâches gardaient des objets de taille 1 alors que D17q/D17r ont joué avec des objets × 1.8")
+    p.add_argument("--sens_past", type=int, default=0, help="1 = l'ouïe, le toucher et le bras du PRÉSENT donnés à l'imagination par objet sont lus par l'œil-cible sur le passé seul (jetons ≤ t). "
+                   "0 (avant) : lus sur la fenêtre entière dont le futur est rempli « immobile » — mesuré le 28 nov. 2026 sur le bébé v4 à 110k, ses gestes, 8 pas : direction de l'objet poussé +0.23 ainsi, +0.56 sur le passé seul")
     p.add_argument("--objimag", type=str, default="", help="IMAGINATION PAR OBJET (av_objimag.py, 13 nov. 2026) : module purement latent (groupes transportés pas à pas + horloge) "
                    "posé sur son œil, utilisé À LA PLACE de l'ancienne imagination pour comparer au but (--goal_img, sans juge) ; chaque pas du plan = un geste, une image")
     p.add_argument("--thing_cost", type=int, default=0, help="IDÉE USER (14 nov. 2026) : pas de juge entraîné — on INTERROGE SES LATENTS là où ça compte : avec --objimag, la scène imaginée "
@@ -799,7 +801,11 @@ def main():
         def sens_now(K):                        # ce qu'il entend, sent et son bras MAINTENANT (latents de son œil-cible) : (K, 3, d)
             if om is None or not getattr(om, "senses", 0): return None
             if "z" not in sn_c:
-                with torch.no_grad(): zf = LN(tgt(tok, torch.arange(tok.size(1), device=dev)[None]))[0]; sn_c["z"] = torch.stack([zf[nv + t], zf[ic + t], zf[ia + t]])
+                with torch.no_grad():
+                    if a.sens_past:                 # SENS DU PRÉSENT SUR LE PASSÉ SEUL (28 nov. 2026, av_gest_diag) : l'œil-cible ne reçoit que les jetons ≤ t, pas le futur rempli « immobile »
+                        cp = torch.cat([torch.arange((t + 1) * npf), nv + torch.arange(t + 1), ic + torch.arange(t + 1), ia + torch.arange(t + 1)]).to(dev); zp = LN(tgt(tok[:, cp], cp[None]))[0]; q = (t + 1) * npf
+                        sn_c["z"] = torch.stack([zp[q + t], zp[q + (t + 1) + t], zp[q + 2 * (t + 1) + t]])
+                    else: zf = LN(tgt(tok, torch.arange(tok.size(1), device=dev)[None]))[0]; sn_c["z"] = torch.stack([zf[nv + t], zf[ic + t], zf[ia + t]])
             return sn_c["z"][None].expand(K, -1, -1)
         sn_c = {}
         def heard(cand, i0=nv):                 # SON ouïe imaginée (le bébé) à t+1 .. t+Hh pour chaque plan : (K, Hh, d) ; i0 = ic : son TOUCHER imaginé
