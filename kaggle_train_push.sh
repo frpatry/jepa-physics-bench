@@ -3,7 +3,7 @@
 #   kernels <nom>-a / <nom>-b qui se relaient ; « autre » = 1 si l'autre kernel a une sortie à reprendre (0 = départ de zéro)
 NOM=${1:?nom}; REC=${2:?recette}; K=${3:?a ou b}; AUTRE=${4:-0}; H=${5:-11}; TOTAL=${6:-110000}; EXTRA=${7:-}
 O=$([ "$K" = a ] && echo b || echo a); DIR=$(mktemp -d); HERE="$(cd "$(dirname "$0")" && pwd)"
-{ echo "import os; os.environ.update(NOM='$NOM', RECETTE='$REC', HEURES='$H', TOTAL='$TOTAL', EXTRA='$EXTRA')"; cat "$HERE/kaggle_train.py"; } > "$DIR/train.py"
+{ echo "import os; os.environ.update(NOM='$NOM', RECETTE='$REC', HEURES='$H', TOTAL='$TOTAL', EXTRA='$EXTRA', START='${START:-}')"; cat "$HERE/kaggle_train.py"; } > "$DIR/train.py"
 SRC=$([ "$AUTRE" = 1 ] && echo "\"francoispatry/$NOM-$O\"" || echo "")
 cat > "$DIR/kernel-metadata.json" <<J
 {"id": "francoispatry/$NOM-$K", "title": "$NOM-$K", "code_file": "train.py", "language": "python", "kernel_type": "script", "is_private": true,
