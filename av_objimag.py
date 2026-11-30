@@ -101,7 +101,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
         if not zero_flow:
             rg = s.flow(hf).transpose(1, 2).reshape(B, 2, s.nP, s.nP); gq = ((P + 0.5) / s.nP * 2 - 1).unsqueeze(2)       # déplacement proposé, lu LÀ OÙ SONT les grains
             dP = A @ F.grid_sample(rg, gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
-            if s.v2:                                                     # BROUILLON : « ce groupe bouge-t-il ? » lu là où sont les grains, moyenné par groupe, tranché à 0.5
+            if s.v2 and getattr(s, "mv_on", True):                       # BROUILLON : « ce groupe bouge-t-il ? » lu là où sont les grains, moyenné par groupe, tranché à 0.5
                 mg = torch.sigmoid(A @ F.grid_sample(s.mvh(hf).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2))
                 dP = dP * ((mg > 0.5).to(mg.dtype) + mg - mg.detach()); MV.append(mg.squeeze(-1))   # (le gradient passe par la valeur douce)
             P = P + dP

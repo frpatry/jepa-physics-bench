@@ -607,6 +607,7 @@ def main():
     p.add_argument("--oi_sens_w", type=float, default=1.0); p.add_argument("--oi_nce", type=float, default=0.5, help="perte de contraste latente sur les sens imaginés (pilote 2 : 0.83 → 0.97)")
     p.add_argument("--oi_eye", type=int, default=0, help="0 = l'imagination lit l'œil-CIBLE (aucun gradient vers l'œil, comme les pilotes) ; 1 = elle lit l'œil EN LIGNE (l'œil apprend aussi à être imaginable)")
     p.add_argument("--oi_v2", type=int, default=0, help="1 = imagination par objet v2 (29 nov. 2026) : BROUILLON « bouge / ne bouge pas » par groupe (seuil franc) + NIVEAUX DE FIABILITÉ en entrée. Une sauvegarde v1 se reprend (têtes neuves, sans effet au départ).")
+    p.add_argument("--oi_gate", type=int, default=1, help="0 = v2 SANS la décision franche « bouge / ne bouge pas » (30 nov. 2026 : elle se ferme toute seule et éteint l'imagination) : restent les niveaux de fiabilité")
     p.add_argument("--oi_move_w", type=float, default=0.01, help="sobriété du brouillon : coût de dire « bouge » (vise la dérive des objets non touchés sans rogner l'amplitude des poussées)")
     p.add_argument("--oi_noise", type=float, default=0.0, help="FIABILITÉ VARIABLE : bruit maximal de la SCÈNE lue à chaque pas imaginé (tiré par pas, une fois sur deux nul ; latents normés)")
     p.add_argument("--oi_sens_noise", type=float, default=0.0, help="idem pour chaque SENS, tiré à part"); p.add_argument("--oi_sens_drop", type=float, default=0.0, help="part de sens ABSENTS (zéro, niveau 1), tirée par sens et par pas")
@@ -680,6 +681,7 @@ def main():
     probes = build_probes(a, nv, npf, dev)
     print(f"sonde PIXELS bruts (repère) : main {probes['pix'][0]:.1f} %, objet {probes['pix'][1]:.1f} % de la largeur ({time.time() - t0:.0f}s)", flush=True)
     torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0) * (2 if a.oi_v2 else 1)).to(dev)
+    if a.oi_w > 0 and a.oi_v2: m.oi.mv_on = bool(a.oi_gate)
     tgt = copy.deepcopy(m.enc).eval()
     for p_ in tgt.parameters(): p_.requires_grad_(False)
     if a.freeze_eye:
