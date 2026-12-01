@@ -151,7 +151,7 @@ def main():
     oi = m.oi.eval(); senses = int(getattr(oi, "senses", 0)); T = int(cfg.get("T", 16)); av_plan0.T = T                                             # Push0 lit la longueur des séquences dans av_plan0
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; K = a.k; t = a.t if a.t >= 0 else T // 2 - 1
     assert 3 <= t and t + K <= T - 1, f"il faut 3 ≤ t et t + k ≤ {T - 1}"
-    wk = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ")}
+    wk = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ", "vary")}   # (« vary » retiré : mêmes scènes pour tous les bébés, et caches() refait les tirages du jeu d'origine)
     if not wk.get("push", 0): log("(la sauvegarde ne porte pas le jeu de poussée : réglages de run_bebe4.sh pris dans av_objpos_diag.PUSH_WKW)"); wk = dict(PUSH_WKW)
     assert not wk.get("blocks") and not wk.get("touch"), "caches() ne refait pas les tirages d'un monde de blocs / d'objets collés"
     wk.update(p_out=0.0, p_parent=0.0, kick=0.0, calm=a.calm)                                                                                 # un objet, table dans le champ, pas de parent (comme l'examen)
