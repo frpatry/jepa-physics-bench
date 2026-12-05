@@ -607,6 +607,7 @@ def main():
     p.add_argument("--oi_sens_w", type=float, default=1.0); p.add_argument("--oi_nce", type=float, default=0.5, help="perte de contraste latente sur les sens imaginés (pilote 2 : 0.83 → 0.97)")
     p.add_argument("--oi_eye", type=int, default=0, help="0 = l'imagination lit l'œil-CIBLE (aucun gradient vers l'œil, comme les pilotes) ; 1 = elle lit l'œil EN LIGNE (l'œil apprend aussi à être imaginable)")
     p.add_argument("--oi_v2", type=int, default=0, help="1 = imagination par objet v2 (29 nov. 2026) : BROUILLON « bouge / ne bouge pas » par groupe (seuil franc) + NIVEAUX DE FIABILITÉ en entrée. Une sauvegarde v1 se reprend (têtes neuves, sans effet au départ).")
+    p.add_argument("--oi_chg_w", type=float, default=0.0, help="imagination par objet : SURPOIDS de la perte sur les cases dont les latents-cibles changent depuis le présent plus que la moyenne de l'image, horloge retirée (5 déc. 2026 : déplacer un objet poussé ne rapportait rien à la perte)")
     p.add_argument("--oi_gate", type=int, default=1, help="0 = v2 SANS la décision franche « bouge / ne bouge pas » (30 nov. 2026 : elle se ferme toute seule et éteint l'imagination) : restent les niveaux de fiabilité")
     p.add_argument("--oi_move_w", type=float, default=0.01, help="sobriété du brouillon : coût de dire « bouge » (vise la dérive des objets non touchés sans rogner l'amplitude des poussées)")
     p.add_argument("--oi_noise", type=float, default=0.0, help="FIABILITÉ VARIABLE : bruit maximal de la SCÈNE lue à chaque pas imaginé (tiré par pas, une fois sur deux nul ; latents normés)")
@@ -1000,9 +1001,16 @@ def main():
                         S0 = torch.stack([zp_[:, int((ci_p == nv + j_ * T + t_o).nonzero()[0, 0])] for j_ in range(3)], 1)
                 sens_on = it > a.oi_sens_from
                 pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None, noise=(a.oi_noise, a.oi_sens_noise, a.oi_sens_drop) if a.oi_v2 and (a.oi_noise > 0 or a.oi_sens_noise > 0 or a.oi_sens_drop > 0) else None)
-                ol = sum(F.smooth_l1_loss(q, Zv[:, t_o + j + 1], beta=0.1) for j, q in enumerate(pl_)) / k_o + a.oi_still * f_o.abs().mean() / k_o
+                if a.oi_chg_w > 0:                                       # SURPOIDS là où les latents-cibles CHANGENT vraiment depuis le présent (horloge retirée = moyenne du lot, par case) : tout dans les latents
+                    ol = 0.0; cw_m = 0.0
+                    for j, q in enumerate(pl_):
+                        dz_ = Zv[:, t_o + j + 1] - Zv[:, t_o]; c_ = (dz_ - dz_.mean(0, keepdim=True)).norm(dim=-1)            # (B, npf) changement propre à la scène
+                        w_ = 1.0 + a.oi_chg_w * (c_ / c_.mean(1, keepdim=True).clamp_min(1e-6) - 1.0).clamp(0.0, 4.0)       # poids normal partout, surpoids au-dessus de la moyenne de l'image
+                        ol = ol + (w_.detach() * F.smooth_l1_loss(q, Zv[:, t_o + j + 1], beta=0.1, reduction="none").mean(-1)).mean(); cw_m += float(w_.max(1).values.mean())
+                    ol = ol / k_o + a.oi_still * f_o.abs().mean() / k_o; cw_m /= k_o
+                else: ol = sum(F.smooth_l1_loss(q, Zv[:, t_o + j + 1], beta=0.1) for j, q in enumerate(pl_)) / k_o + a.oi_still * f_o.abs().mean() / k_o
                 if a.oi_v2 and m.oi.last_gate is not None: ol = ol + a.oi_move_w * m.oi.last_gate.float().mean()
-                oi_c = [float(F.smooth_l1_loss(pl_[-1].detach(), Zv[:, t_o + k_o], beta=0.1)), float(F.smooth_l1_loss(Zv[:, t_o], Zv[:, t_o + k_o], beta=0.1)), float(f_o.detach().norm(dim=-1).mean()) * a.P, float(km), float("nan"), float((m.oi.last_gate > 0.5).float().mean()) if a.oi_v2 and m.oi.last_gate is not None else float("nan"), float(m.oi.last_gate.float().mean()) if a.oi_v2 and m.oi.last_gate is not None else float("nan")]
+                oi_c = [float(F.smooth_l1_loss(pl_[-1].detach(), Zv[:, t_o + k_o], beta=0.1)), float(F.smooth_l1_loss(Zv[:, t_o], Zv[:, t_o + k_o], beta=0.1)), float(f_o.detach().norm(dim=-1).mean()) * a.P, float(km), float("nan"), float((m.oi.last_gate > 0.5).float().mean()) if a.oi_v2 and m.oi.last_gate is not None else float("nan"), float(m.oi.last_gate.float().mean()) if a.oi_v2 and m.oi.last_gate is not None else float("nan"), cw_m if a.oi_chg_w > 0 else float("nan")]
                 if sens_on:
                     rs_w = min(1.0, (it - a.oi_sens_from) / a.oi_sens_ramp) if a.oi_sens_ramp > 0 else 1.0
                     sl_ = sum(F.smooth_l1_loss(x, Zs[:, :, t_o + j + 1], beta=0.1) for j, x in enumerate(SN_)) / k_o; ol = ol + rs_w * a.oi_sens_w * sl_; oi_c[4] = float(sl_)
@@ -1053,7 +1061,7 @@ def main():
         if it % 500 == 0 and oi_hist:
             oh_ = np.nanmean(np.array(oi_hist[-500:], dtype=np.float64), 0)
             print(f"      IMAGINATION PAR OBJET (pas à pas, horizon jusqu'à {int(oh_[3] + 0.5)}{', échauffement sans déplacement' if it - a.oi_from <= a.oi_warm else ''}) | erreur latente au dernier pas {oh_[0]:.4f} "
-                  f"(recopier {oh_[1]:.4f}) | déplacement moyen {oh_[2]:.2f} px" + (f" | SENS imaginés (ouïe, toucher, bras) {oh_[4]:.4f}" if it > a.oi_sens_from else "") + (f" | décision « bouge » : {oh_[5]:.0%} des grains (valeur moyenne {oh_[6]:.2f})" if a.oi_v2 and oh_[5] == oh_[5] else ""), flush=True)
+                  f"(recopier {oh_[1]:.4f}) | déplacement moyen {oh_[2]:.2f} px" + (f" | SENS imaginés (ouïe, toucher, bras) {oh_[4]:.4f}" if it > a.oi_sens_from else "") + (f" | décision « bouge » : {oh_[5]:.0%} des grains (valeur moyenne {oh_[6]:.2f})" if a.oi_v2 and oh_[5] == oh_[5] else "") + (f" | surpoids max par image {oh_[7]:.2f}" if a.oi_chg_w > 0 else ""), flush=True)
         if it % 500 == 0 and roll_hist:
             rh_ = np.array(roll_hist[-500:]); print("      DÉROULE (erreur par pas, en repartant de son imagination) : " + " | ".join(f"pas {k + 1} {x:.4f}" for k, x in enumerate(rh_.mean(0))), flush=True)
             if roll_obj_hist:
