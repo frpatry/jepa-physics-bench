@@ -22,8 +22,11 @@ from av_judge import auc
 
 
 class ObjImag(nn.Module):
-    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0):
-        super().__init__(); s.anchor, s.vmax = anchor, 1.5   # anchor (5 déc. 2026, av_dilute_diag : le groupe d'une chose pesait à 50 % sur du fond, et le fond dérivait librement de 2.3 px par pas) : voir _roll
+    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0):
+        super().__init__(); s.blur = blur
+        if blur:    # FLOU LIBRE (5 déc. 2026) : décaler le fond d'une fraction de case rapportait 12 % de perte (ça floute et gomme le tremblement des cibles) et le champ de déplacement servait
+            s.blh = nn.Linear(h, 9); nn.init.zeros_(s.blh.weight); nn.init.zeros_(s.blh.bias); s.blh.bias.data[4] = 4.0   # de bouton de flou -> à chaque pas, chaque case choisit son mélange avec ses 8 voisines, SANS déplacement (départ ≈ rien)
+        s.anchor, s.vmax = anchor, 1.5   # anchor (5 déc. 2026, av_dilute_diag : le groupe d'une chose pesait à 50 % sur du fond, et le fond dérivait librement de 2.3 px par pas) : voir _roll
         s.nP, s.npf, s.beta, s.gate, s.audio, s.senses, s.v2 = nP, nP * nP, beta, gate, audio, senses, v2; s.last_gate = None
         if v2:      # 29 nov. 2026 (accord user ; idées : latent / diffusion / modality forcing) — (1) BROUILLON : avant de déplacer, il DÉCIDE par groupe « bouge / ne bouge pas »
             s.mvh = nn.Linear(h, 1); nn.init.zeros_(s.mvh.weight); nn.init.constant_(s.mvh.bias, 3.0)   # (seuil franc : une chose dite immobile est recopiée telle quelle ; départ : tout peut bouger = comme avant)
@@ -110,7 +113,11 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
                 mg = torch.sigmoid(A @ F.grid_sample(s.mvh(hf).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2))
                 dP = dP * ((mg > 0.5).to(mg.dtype) + mg - mg.detach()); MV.append(mg.squeeze(-1))   # (le gradient passe par la valeur douce)
             P = P + dP
-        num, den = s.splat(C, P - s.xy[None], w); Zc = (num + 0.05 * fill) / (den.unsqueeze(-1) + 0.05) + s.clock[t + j]; preds.append(Zc)
+        num, den = s.splat(C, P - s.xy[None], w); Zc = (num + 0.05 * fill) / (den.unsqueeze(-1) + 0.05)
+        if s.blur:
+            pt = F.unfold(F.pad(Zc.transpose(1, 2).reshape(B, d, s.nP, s.nP), (1, 1, 1, 1), mode="replicate"), 3).view(B, d, 9, n)
+            Zc = torch.einsum("bdkn,bnk->bnd", pt, torch.softmax(s.blh(hf), -1))
+        Zc = Zc + s.clock[t + j]; preds.append(Zc)
     s.last_gate = torch.stack(MV, 1) if MV else None                   # (B, k, npf) « bouge » par pas et par grain (pour la perte de sobriété et les mesures)
     return preds, P - s.xy[None], o, (AF, AB, SN)
 ObjImag.roll = _roll
@@ -208,6 +215,7 @@ def main():
     p.add_argument("--chain", type=int, default=0, help="1 = PAS À PAS : le module d'un pas enchaîné k fois avec le geste de chaque pas (perte latente à chaque pas)")
     p.add_argument("--init", type=str, default="", help="module de départ (ex. objimag_D17s_v5.pt : horloge, lissage, groupes déjà appris)")
     p.add_argument("--long_pow", type=float, default=0.0, help="tirage des horizons ∝ k^long_pow (0 = uniforme ; 1 = les longs plus souvent)")
+    p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
     p.add_argument("--init_baby", type=int, default=0, help="1 = part du module d'imagination déjà appris DANS le bébé (--ckpt)")
     p.add_argument("--gate", type=int, default=0, help="1 = v3 : déplacement × « chose » (échec, gardé pour mémoire)")
@@ -222,7 +230,7 @@ def main():
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; ix = torch.arange(nv, device=dev)
     co = {"weight": ck["m"]["co_proj.weight"], "bias": ck["m"]["co_proj.bias"]} if "co_proj.weight" in ck["m"] else None
     assert a.chain or not (a.audio or a.senses), "--audio / --senses : avec --chain 1"
-    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor).to(dev)
+    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur).to(dev)
     if a.init_baby: r_ = m.load_state_dict({k_[3:]: x_ for k_, x_ in ck["m"].items() if k_.startswith("oi.")}, strict=False); print(f"module de départ : celui du bébé (manquant : {r_.missing_keys}, en trop : {r_.unexpected_keys})", flush=True)
     if a.init: r_ = m.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["m"], strict=False); print(f"module de départ : {a.init} (neuf : {sorted({k.split('.')[0] for k in r_.missing_keys})})", flush=True)
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=0.01); sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
@@ -265,7 +273,7 @@ def main():
         if it % 250 == 0:
             log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s")
         if it % a.eval_every == 0 or it == a.steps:
-            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor), it=it, base=a.ckpt), a.out)
+            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur), it=it, base=a.ckpt), a.out)
     log(f"total {time.time() - t_:.0f}s")
 
 
