@@ -18,11 +18,12 @@ from av_world0 import gen_world0, VIEW
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=3000); p.add_argument("--tk", type=str, default="7:8,3:12")
+    p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=3000); p.add_argument("--tk", type=str, default="7:8,3:12"); p.add_argument("--oi", type=str, default="", help="module d'imagination entraîné à part (av_objimag.py --out), à la place de celui du bébé")
     p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     m = baby_from_cfg(cfg, dev); m.load_state_dict(ck["m"]); m.eval(); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T; oi = m.oi
+    if a.oi: sd_ = torch.load(a.oi, map_location=dev, weights_only=False); oi.load_state_dict(sd_["m"]); oi.anchor = int(sd_["cfg"].get("anchor", 0)); oi.eval(); print(f"module d'imagination : {a.oi} (pas {sd_['it']}, fond ancré : {oi.anchor})", flush=True)
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]
     wkw = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ", "vary")}; sc = float(wkw.get("obj_scale", 1.0))
     we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0}
