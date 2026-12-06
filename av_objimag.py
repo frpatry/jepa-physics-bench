@@ -22,8 +22,11 @@ from av_judge import auc
 
 
 class ObjImag(nn.Module):
-    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0):
-        super().__init__(); s.blur = blur
+    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0, move=0):
+        super().__init__(); s.blur = blur; s.move = move; s.last_move = None
+        if move:    # « ÇA BOUGE MAINTENANT » (6 déc. 2026, av_unbrake_diag : lever le frein de l'objet QUAND il est poussé = erreur latente −13 % au lieu de −8 %, mais le lever toujours = objet immobile qui part de 3.5 px)
+            s.mvg = nn.Sequential(nn.Linear(h + (3 * d if senses else 0), h), nn.GELU(), nn.Linear(h, 1))   # un 2e nombre par groupe et par pas, d'après la scène et les sens qu'il vient d'imaginer (toucher, ouïe, bras)
+            nn.init.zeros_(s.mvg[2].weight); nn.init.constant_(s.mvg[2].bias, -3.0)                         # départ ≈ 0.05 : presque le module d'avant ; « chose » (anchor 2) garde son métier : main et fond
         if blur:    # FLOU LIBRE (5 déc. 2026) : décaler le fond d'une fraction de case rapportait 12 % de perte (ça floute et gomme le tremblement des cibles) et le champ de déplacement servait
             s.blh = nn.Linear(h, 9); nn.init.zeros_(s.blh.weight); nn.init.zeros_(s.blh.bias); s.blh.bias.data[4] = 4.0   # de bouton de flou -> à chaque pas, chaque case choisit son mélange avec ses 8 voisines, SANS déplacement (départ ≈ rien)
         s.anchor, s.vmax = anchor, 1.5   # anchor (5 déc. 2026, av_dilute_diag : le groupe d'une chose pesait à 50 % sur du fond, et le fond dérivait librement de 2.3 px par pas) : voir _roll
@@ -80,7 +83,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
     B, n, d = Zt.shape; dev = Zt.device; C = Zt - s.clock[t]
     C = F.conv2d(C.transpose(1, 2).reshape(B * d, 1, s.nP, s.nP), s.smooth[None, None], padding=1).reshape(B, d, n).transpose(1, 2) * s.gain
     u = F.normalize(s.proj(Zt), dim=-1); A = torch.softmax(s.ps.exp() * (u @ u.transpose(1, 2)), -1); k1 = torch.ones(B, dtype=torch.long, device=dev)
-    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []; MV = []   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
+    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []; MV = []; MVG = []   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
     for j in range(1, k + 1):
         g = cmd[:, t + j]
         if j > 1: gp = cmd[:, t + j - 1]; pr = torch.cat([pr[:, :2] + 0.1 * gp, gp], -1)                # main SENTIE mise à jour par le geste déjà fait (pas de proprioception du futur)
@@ -109,7 +112,12 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
                 ow = o.unsqueeze(-1); rb = s.vmax * torch.tanh(rr / s.vmax)   # pas de « chose ≈ 0 et déplacement énorme », le contournement de --gate), et la moyenne de son groupe ne compte que les « choses »
                 qf = ow / ow.detach().amax(1, keepdim=True).clamp_min(1e-4) if s.anchor >= 2 else ow
                 if s.anchor >= 3: qf = qf ** 3 / (qf ** 3 + 1e-3)       # anchor 3 : facteur qui SATURE (0.04 -> 0.06, 0.2 -> 0.89, 0.77 -> 1.0) : avec anchor 2 l'objet, 4× moins « chose » que la main, ne faisait que 23 % d'un pas pourtant bien proposé (av_brake_diag)
-                grp = (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3); dP = qf * grp
+                grp = (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3)
+                if s.move:                                               # le frein « chose » est relevé vers 1 quand le groupe dit « ça bouge maintenant » (lu là où sont les grains, moyenne du groupe sur les « choses »)
+                    mi = torch.cat([hf, sens.detach().flatten(1).unsqueeze(1).expand(-1, n, -1)], -1) if s.senses else hf
+                    ml = F.grid_sample(s.mvg(mi).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
+                    mg = torch.sigmoid((A @ (ow * ml)) / (A @ ow).clamp_min(1e-3)); qf = qf + (1 - qf) * mg; MVG.append(mg.squeeze(-1))
+                dP = qf * grp
                 if getattr(s, "dp_hook", None) is not None: dP = s.dp_hook(j, dP, qf, grp)   # MESURE seulement (av_unbrake_diag) : jamais posé à l'entraînement
                 # anchor 2 : « chose » RELATIVE à la plus nette de l'image (avec anchor 1, « chose » ≈ 0.03 sur l'objet plafonnait le pas à 0.2 px : bonne direction, frein à main)
             else: dP = A @ rr
@@ -122,6 +130,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
             pt = F.unfold(F.pad(Zc.transpose(1, 2).reshape(B, d, s.nP, s.nP), (1, 1, 1, 1), mode="replicate"), 3).view(B, d, 9, n)
             Zc = torch.einsum("bdkn,bnk->bnd", pt, torch.softmax(s.blh(hf), -1))
         Zc = Zc + s.clock[t + j]; preds.append(Zc)
+    if MVG: s.last_move = torch.stack(MVG, 1).detach()                   # (B, k, npf) « ça bouge maintenant » par pas et par grain (mesures)
     s.last_gate = torch.stack(MV, 1) if MV else None                   # (B, k, npf) « bouge » par pas et par grain (pour la perte de sobriété et les mesures)
     return preds, P - s.xy[None], o, (AF, AB, SN)
 ObjImag.roll = _roll
@@ -170,11 +179,13 @@ def build_exam(m, latents, wkw, sc, T, nP, P_, npf, n_eval, kmax, chain, audio, 
                             for nm_, q_ in (("af", AF[-1]), ("ab", AB[-1]), ("ac", Za[:, t])): R.setdefault(nm_, []).append((q_ - Za[:, t + k]).abs().mean(-1).cpu())
                     else: pr, f, o = m(Z[:, t], cd, t, k); ps_, _, _ = m(Z[:, t], cd, t, k, zero_flow=True)
                     f = f.cpu() * P_; o = o.cpu()
+                    mv_ = m.last_move.amax(1).cpu() if chain and getattr(m, "move", 0) else None   # « ça bouge maintenant » : le plus fort des k pas, par grain
                     fo, fh = FO[sl, t], FH[sl, t]; core = ((fo >= 0.5) & (fh < 0.1)).float(); hc = (fh >= 0.5).float(); bg = ((fo < 0.02) & (fh < 0.02)).float()
                     avg = lambda x, M: (x * M.unsqueeze(-1)).sum(1) / M.sum(1, keepdim=True).clamp_min(1) if x.dim() == 3 else (x * M).sum(1) / M.sum(1).clamp_min(1)
                     R["dt"].append(POS[sl, t + k] - POS[sl, t]); R["di"].append(avg(f, core)); R["ht"].append(HND[sl, t + k] - HND[sl, t]); R["hi"].append(avg(f, hc))
                     ev = (((fo >= 0.1) | (FO[sl, t + k] >= 0.1)) & (fh < 0.02) & (FH[sl, t + k] < 0.02)).float()
                     for nm, q in (("ec", Z[:, t]), ("es", ps_), ("em", pr)): R[nm].append(avg((q - Z[:, t + k]).abs().mean(-1).cpu(), ev))
+                    if mv_ is not None: R.setdefault("mg", []).append(avg(mv_, core)); R.setdefault("mh", []).append(avg(mv_, hc)); R.setdefault("mb", []).append(avg(mv_, bg))
                     R["oo"].append(avg(o, core)); R["ob"].append(avg(o, bg)); R["oh"].append(avg(o, hc)); R["tc"].append(TCH[sl, t + 1:t + k + 1].any(1) & (core.sum(1) > 0) & (ev.sum(1) > 0))
             R = {x: torch.cat(y) for x, y in R.items()}; dn = R["dt"].norm(dim=-1); okc = R["oo"] > -1
             if "se" in R: log(f"   t={t} k={k} | OUÏE imaginée : erreur avec la scène {float(R['af'].mean()):.3f} | corps seul {float(R['ab'].mean()):.3f} | recopier {float(R['ac'].mean()):.3f} || "
@@ -192,13 +203,15 @@ def build_exam(m, latents, wkw, sc, T, nP, P_, npf, n_eval, kmax, chain, audio, 
                         f"sens VRAI {pa(R[f'sr{i_}'])} | sens IMAGINÉ {pa(R[f'si{i_}'], key=f'sens{i_}_pres_k{k}')} | lecture apprise sur le VRAI, appliquée à l'IMAGINÉ {pa(R[f'sr{i_}'], R[f'si{i_}'], key=f'transport{i_}_pres_k{k}')}")
             log(f"   t={t} k={k} | « chose » dite sur : objet {float(R['oo'].mean()):.2f}, main {float(R['oh'][R['ht'].abs().sum(-1) >= 0].mean()):.2f}, fond {float(R['ob'].mean()):.2f} | "
                 f"main : vrai {float(R['ht'].norm(dim=-1).mean()):.2f} px, imaginé {float(R['hi'].norm(dim=-1).mean()):.2f}, cos {float(F.cosine_similarity(R['hi'], R['ht'], dim=-1)[R['ht'].norm(dim=-1) > 0.5].mean()):+.2f}")
+            if "mg" in R: log(f"   t={t} k={k} | « ça bouge maintenant » (le plus fort des {k} pas) dit sur : main {float(R['mh'].mean()):.2f}, fond {float(R['mb'].mean()):.2f}")
             for nm, s_ in (("objet jamais touché (immobile)", (dn < 0.3)), ("déplacé de 0.5–2 px", (dn >= 0.5) & (dn < 2)), ("déplacé de 2–4 px", (dn >= 2) & (dn < 4)), ("déplacé de 4–8 px", (dn >= 4) & (dn < 8)), ("déplacé de > 8 px", dn >= 8)):
                 if int(s_.sum()) < 10: log(f"      {nm:>32s} | n={int(s_.sum()):4d} | trop peu"); continue
                 cs = float(F.cosine_similarity(R["di"][s_], R["dt"][s_], dim=-1).mean()) if float(dn[s_].mean()) > 0.4 else float("nan")
                 if nm.startswith("objet jamais"): RES[f"immobile_k{k}"] = float(R["di"][s_].norm(dim=-1).mean())
                 if nm.startswith("déplacé de 4"): RES[f"amp_k{k}"] = float(R["di"][s_].norm(dim=-1).mean()) / float(dn[s_].mean()); RES[f"cos_k{k}"] = cs
                 log(f"      {nm:>32s} | n={int(s_.sum()):4d} | vrai {float(dn[s_].mean()):5.2f} px | imaginé {float(R['di'][s_].norm(dim=-1).mean()):5.2f} | cos {cs:+.2f} | erreur de déplacement {float((R['di'][s_] - R['dt'][s_]).norm(dim=-1).mean()):5.2f} "
-                    f"| erreur latente sur l'objet : recopier {float(R['ec'][s_].mean()):.3f} | recopier + horloge {float(R['es'][s_].mean()):.3f} | MODULE {float(R['em'][s_].mean()):.3f}")
+                    f"| erreur latente sur l'objet : recopier {float(R['ec'][s_].mean()):.3f} | recopier + horloge {float(R['es'][s_].mean()):.3f} | MODULE {float(R['em'][s_].mean()):.3f}"
+                    + (f" | « ça bouge maintenant » {float(R['mg'][s_].mean()):.2f}" if "mg" in R else ""))
         m.train(); return RES
 
     return exam
@@ -221,6 +234,7 @@ def main():
     p.add_argument("--long_pow", type=float, default=0.0, help="tirage des horizons ∝ k^long_pow (0 = uniforme ; 1 = les longs plus souvent)")
     p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) ; 2 = pareil avec la part de « chose » relative à la plus nette de l'image ; 3 = pareil avec un facteur qui sature (tout ce qui est nettement plus « chose » que le fond fait son pas entier) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
+    p.add_argument("--move", type=int, default=0, help="1 = un 2e nombre par groupe et par pas, « ça bouge maintenant » (scène + sens imaginés), qui relève le frein « chose » vers 1 (6 déc. 2026) ; avec --anchor 2")
     p.add_argument("--init_baby", type=int, default=0, help="1 = part du module d'imagination déjà appris DANS le bébé (--ckpt)")
     p.add_argument("--gate", type=int, default=0, help="1 = v3 : déplacement × « chose » (échec, gardé pour mémoire)")
     p.add_argument("--thing_w", type=float, default=0.0, help="a priori « peu de choses, beaucoup de fond » : petit coût sur la part de cases dites « chose »")
@@ -234,7 +248,7 @@ def main():
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; ix = torch.arange(nv, device=dev)
     co = {"weight": ck["m"]["co_proj.weight"], "bias": ck["m"]["co_proj.bias"]} if "co_proj.weight" in ck["m"] else None
     assert a.chain or not (a.audio or a.senses), "--audio / --senses : avec --chain 1"
-    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur).to(dev)
+    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move).to(dev)
     if a.init_baby: r_ = m.load_state_dict({k_[3:]: x_ for k_, x_ in ck["m"].items() if k_.startswith("oi.")}, strict=False); print(f"module de départ : celui du bébé (manquant : {r_.missing_keys}, en trop : {r_.unexpected_keys})", flush=True)
     if a.init: r_ = m.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["m"], strict=False); print(f"module de départ : {a.init} (neuf : {sorted({k.split('.')[0] for k in r_.missing_keys})})", flush=True)
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=0.01); sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
@@ -277,7 +291,7 @@ def main():
         if it % 250 == 0:
             log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s")
         if it % a.eval_every == 0 or it == a.steps:
-            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur), it=it, base=a.ckpt), a.out)
+            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move), it=it, base=a.ckpt), a.out)
     log(f"total {time.time() - t_:.0f}s")
 
 
