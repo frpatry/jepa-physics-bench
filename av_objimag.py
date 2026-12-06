@@ -109,7 +109,9 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
                 ow = o.unsqueeze(-1); rb = s.vmax * torch.tanh(rr / s.vmax)   # pas de « chose ≈ 0 et déplacement énorme », le contournement de --gate), et la moyenne de son groupe ne compte que les « choses »
                 qf = ow / ow.detach().amax(1, keepdim=True).clamp_min(1e-4) if s.anchor >= 2 else ow
                 if s.anchor >= 3: qf = qf ** 3 / (qf ** 3 + 1e-3)       # anchor 3 : facteur qui SATURE (0.04 -> 0.06, 0.2 -> 0.89, 0.77 -> 1.0) : avec anchor 2 l'objet, 4× moins « chose » que la main, ne faisait que 23 % d'un pas pourtant bien proposé (av_brake_diag)
-                dP = qf * (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3)   # anchor 2 : « chose » RELATIVE à la plus nette de l'image (avec anchor 1, « chose » ≈ 0.03 sur l'objet plafonnait le pas à 0.2 px : bonne direction, frein à main)
+                grp = (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3); dP = qf * grp
+                if getattr(s, "dp_hook", None) is not None: dP = s.dp_hook(j, dP, qf, grp)   # MESURE seulement (av_unbrake_diag) : jamais posé à l'entraînement
+                # anchor 2 : « chose » RELATIVE à la plus nette de l'image (avec anchor 1, « chose » ≈ 0.03 sur l'objet plafonnait le pas à 0.2 px : bonne direction, frein à main)
             else: dP = A @ rr
             if s.v2 and getattr(s, "mv_on", True):                       # BROUILLON : « ce groupe bouge-t-il ? » lu là où sont les grains, moyenné par groupe, tranché à 0.5
                 mg = torch.sigmoid(A @ F.grid_sample(s.mvh(hf).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2))
