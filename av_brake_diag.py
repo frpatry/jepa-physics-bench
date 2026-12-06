@@ -44,7 +44,7 @@ def main():
                     if oi.senses: x = x + oi.sens_in(Zs[:, :, t].flatten(1)).unsqueeze(1)
                     hf = oi.tr(x); rr = oi.flow(hf); u = F.normalize(oi.proj(Zt), dim=-1); A = torch.softmax(oi.ps.exp() * (u @ u.transpose(1, 2)), -1)
                     o = torch.sigmoid(oi.objh(hf)).squeeze(-1); ow = o.unsqueeze(-1); rb = oi.vmax * torch.tanh(rr / oi.vmax); grp = (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3)
-                    q = (o / o.amax(1, keepdim=True).clamp_min(1e-4)) if oi.anchor >= 2 else o; f = q.unsqueeze(-1) * grp
+                    q = (o / o.amax(1, keepdim=True).clamp_min(1e-4)) if oi.anchor >= 2 else o; q = q ** 3 / (q ** 3 + 1e-3) if oi.anchor >= 3 else q; f = q.unsqueeze(-1) * grp
                     if t == 7: R["chk"].append((f - oi.roll(Zt, cmd, prop, tch, t, 1, sens=Zs[:, :, t] if oi.senses else None)[1]).abs().amax().cpu().view(1))   # même calcul que le module ?
                     rr, rb, grp, f, o, q = rr.cpu() * P_, rb.cpu() * P_, grp.cpu() * P_, f.cpu() * P_, o.cpu(), q.cpu()
                     Wh = FH[sl, t]; Wo = FO[sl, t] * (FH[sl, t] < 0.1).float(); Wb = ((FO[sl, t] < 0.02) & (FH[sl, t] < 0.02)).float()
