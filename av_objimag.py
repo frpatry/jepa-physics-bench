@@ -22,8 +22,11 @@ from av_judge import auc
 
 
 class ObjImag(nn.Module):
-    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0, move=0, head=0):
-        super().__init__(); s.blur = blur; s.move = move; s.head = head; s.last_move = None
+    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0, move=0, head=0, self_hand=0):
+        super().__init__(); s.blur = blur; s.move = move; s.head = head; s.last_move = None; s.self_hand = self_hand; s.hand_r = 0.55; s.last_lw = None
+        # self_hand (8 déc. 2026, idée user : « on n'imagine pas sa main, on la sent ») : av_share_diag = 98 % du gradient de la tête de déplacement vient de la main et s'oppose à celui de l'objet qui bouge.
+        # Les grains situés là où il SENT sa main (sens du bras ; carré de demi-côté hand_r cases) suivent le GESTE, sans passer par la tête ; ils ne comptent ni dans la moyenne des groupes ni dans le repère du frein
+        # « chose » ; et les cases où il sentira sa main pèsent 10× moins dans la perte (last_lw). Il VOIT toujours sa main (rien n'est effacé) : il n'a plus à la dessiner.
         if head:    # TÊTE « BOUGE × DIRECTION » (7 déc. 2026, av_head_diag : la tête linéaire recopie le geste partout — 79 % expliqué par le pas de la main — et seul le frein « chose », fixé au 1er pas, choisit qui bouge ;
             hi_ = h + (3 * d if senses else 0)   # pourtant une sonde « bouge » lue sur le module × sa proposition donne 111 % de l'amplitude, immobile 0.04 px) : à CHAQUE pas, d'après la scène ET les sens qu'il vient d'imaginer,
             s.hd = nn.Sequential(nn.Linear(hi_, h), nn.GELU(), nn.Linear(h, 3)); nn.init.zeros_(s.hd[2].weight); nn.init.zeros_(s.hd[2].bias)   # une correction de direction (2) et un « bouge » (1) ; départ : sans effet
@@ -87,11 +90,15 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
     B, n, d = Zt.shape; dev = Zt.device; C = Zt - s.clock[t]
     C = F.conv2d(C.transpose(1, 2).reshape(B * d, 1, s.nP, s.nP), s.smooth[None, None], padding=1).reshape(B, d, n).transpose(1, 2) * s.gain
     u = F.normalize(s.proj(Zt), dim=-1); A = torch.softmax(s.ps.exp() * (u @ u.transpose(1, 2)), -1); k1 = torch.ones(B, dtype=torch.long, device=dev)
-    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []; MV = []; MVG = []   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
+    P = s.xy[None].expand(B, -1, -1).clone(); pr = prop[:, t].clone(); Zc = Zt; preds = []; o = None; AF, AB, SN = [], [], []; MV = []; MVG = []; LW = []; sh = getattr(s, "self_hand", 0)
+    box = lambda hp: (torch.minimum(s.xy[None] + 0.5, hp[:, None] + s.hand_r) - torch.maximum(s.xy[None] - 0.5, hp[:, None] - s.hand_r)).clamp(0, 1).prod(-1)   # part de chaque case couverte par la main sentie (hp en cases)
+    cas = lambda q: (q / 2 + 0.5) * s.nP - 0.5                           # position sentie (−1..1) -> cases
+    if sh: hw = (2 * box(cas(prop[:, t, :2].float()))).clamp(0, 1).unsqueeze(-1)   # grains qui SONT la main au départ (ils le restent)   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
     for j in range(1, k + 1):
         g = cmd[:, t + j]
         if j > 1: gp = cmd[:, t + j - 1]; pr = torch.cat([pr[:, :2] + 0.1 * gp, gp], -1)                # main SENTIE mise à jour par le geste déjà fait (pas de proprioception du futur)
         cd = torch.cat([g, g, pr, tch[:, t] if j == 1 else torch.zeros_like(tch[:, t])], -1)
+        if sh: LW.append(1 - 0.9 * box(cas((pr[:, :2] + 0.1 * g).float())))   # là où il sentira sa main à t+j : presque pas de perte
         Zin, sin_ = Zc, sens
         if s.v2 and noise is not None:                                   # FIABILITÉ VARIABLE : ce qu'il LIT est plus ou moins net, niveau tiré à part pour la scène et pour chaque sens ;
             lv = torch.zeros(B, 4, device=dev)                           # (le contenu transporté et les cibles ne sont pas touchés ; un sens absent vaut zéro, niveau 1)
@@ -115,10 +122,10 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
             rg = fl.transpose(1, 2).reshape(B, 2, s.nP, s.nP); gq = ((P + 0.5) / s.nP * 2 - 1).unsqueeze(2)       # déplacement proposé, lu LÀ OÙ SONT les grains
             rr = F.grid_sample(rg, gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
             if s.anchor:                                                 # FOND ANCRÉ + GROUPES NETS : un grain se déplace à hauteur de sa part de « chose » (le fond reste), d'un pas BORNÉ (≤ vmax cases :
-                ow = o.unsqueeze(-1); rb = s.vmax * torch.tanh(rr / s.vmax)   # pas de « chose ≈ 0 et déplacement énorme », le contournement de --gate), et la moyenne de son groupe ne compte que les « choses »
-                qf = ow / ow.detach().amax(1, keepdim=True).clamp_min(1e-4) if s.anchor >= 2 else ow
+                ow = o.unsqueeze(-1); rb = s.vmax * torch.tanh(rr / s.vmax); og_ = ow * (1 - hw) if sh else ow   # pas de « chose ≈ 0 et déplacement énorme », le contournement de --gate), et la moyenne de son groupe ne compte que les « choses »
+                qf = (ow / og_.detach().amax(1, keepdim=True).clamp_min(1e-4)).clamp(max=1.0) if s.anchor >= 2 else ow
                 if s.anchor >= 3: qf = qf ** 3 / (qf ** 3 + 1e-3)       # anchor 3 : facteur qui SATURE (0.04 -> 0.06, 0.2 -> 0.89, 0.77 -> 1.0) : avec anchor 2 l'objet, 4× moins « chose » que la main, ne faisait que 23 % d'un pas pourtant bien proposé (av_brake_diag)
-                grp = (A @ (ow * rb)) / (A @ ow).clamp_min(1e-3)
+                grp = (A @ (og_ * rb)) / (A @ og_).clamp_min(1e-3)
                 if s.move:                                               # le frein « chose » est relevé vers 1 quand le groupe dit « ça bouge maintenant » (lu là où sont les grains, moyenne du groupe sur les « choses »)
                     mi = torch.cat([hf, sens.detach().flatten(1).unsqueeze(1).expand(-1, n, -1)], -1) if s.senses else hf
                     ml = F.grid_sample(s.mvg(mi).transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
@@ -127,6 +134,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
                     ml = F.grid_sample(gl.transpose(1, 2).reshape(B, 1, s.nP, s.nP), gq, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1).transpose(1, 2)
                     ml = (A @ (ow * ml)) / (A @ ow).clamp_min(1e-3); qf = torch.sigmoid(ml + torch.logit(qf.clamp(1e-4, 1 - 1e-4))) if s.head == 1 else torch.sigmoid(ml); MVG.append(qf.squeeze(-1))
                 dP = qf * grp
+                if sh: dP = hw * (0.05 * s.nP * g).unsqueeze(1) + (1 - hw) * dP   # la main suit le geste (0.05 = échelle des commandes)
                 if getattr(s, "dp_hook", None) is not None: dP = s.dp_hook(j, dP, qf, grp)   # MESURE seulement (av_unbrake_diag) : jamais posé à l'entraînement
                 # anchor 2 : « chose » RELATIVE à la plus nette de l'image (avec anchor 1, « chose » ≈ 0.03 sur l'objet plafonnait le pas à 0.2 px : bonne direction, frein à main)
             else: dP = A @ rr
@@ -139,6 +147,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
             pt = F.unfold(F.pad(Zc.transpose(1, 2).reshape(B, d, s.nP, s.nP), (1, 1, 1, 1), mode="replicate"), 3).view(B, d, 9, n)
             Zc = torch.einsum("bdkn,bnk->bnd", pt, torch.softmax(s.blh(hf), -1))
         Zc = Zc + s.clock[t + j]; preds.append(Zc)
+    if LW: s.last_lw = torch.stack(LW, 1)                               # (B, k, npf) poids de perte par pas et par case
     if MVG: s.last_move = torch.stack(MVG, 1).detach()                   # (B, k, npf) « ça bouge maintenant » par pas et par grain (mesures)
     s.last_gate = torch.stack(MV, 1) if MV else None                   # (B, k, npf) « bouge » par pas et par grain (pour la perte de sobriété et les mesures)
     return preds, P - s.xy[None], o, (AF, AB, SN)
@@ -244,6 +253,7 @@ def main():
     p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) ; 2 = pareil avec la part de « chose » relative à la plus nette de l'image ; 3 = pareil avec un facteur qui sature (tout ce qui est nettement plus « chose » que le fond fait son pas entier) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
     p.add_argument("--move", type=int, default=0, help="1 = un 2e nombre par groupe et par pas, « ça bouge maintenant » (scène + sens imaginés), qui relève le frein « chose » vers 1 (6 déc. 2026) ; avec --anchor 2")
+    p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
     p.add_argument("--head", type=int, default=0, help="1 = tête « bouge × direction » : à chaque pas, correction de direction + « bouge » par groupe (scène + sens imaginés), ajouté en logit au frein « chose » (7 déc. 2026) ; 2 = « bouge » remplace le frein (contrôle : départ depuis la sonde, av_head_init.py) ; avec --anchor 2")
     p.add_argument("--init_baby", type=int, default=0, help="1 = part du module d'imagination déjà appris DANS le bébé (--ckpt)")
     p.add_argument("--gate", type=int, default=0, help="1 = v3 : déplacement × « chose » (échec, gardé pour mémoire)")
@@ -258,7 +268,7 @@ def main():
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; ix = torch.arange(nv, device=dev)
     co = {"weight": ck["m"]["co_proj.weight"], "bias": ck["m"]["co_proj.bias"]} if "co_proj.weight" in ck["m"] else None
     assert a.chain or not (a.audio or a.senses), "--audio / --senses : avec --chain 1"
-    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head).to(dev)
+    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand).to(dev)
     if a.init_baby: r_ = m.load_state_dict({k_[3:]: x_ for k_, x_ in ck["m"].items() if k_.startswith("oi.")}, strict=False); print(f"module de départ : celui du bébé (manquant : {r_.missing_keys}, en trop : {r_.unexpected_keys})", flush=True)
     if a.init: r_ = m.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["m"], strict=False); print(f"module de départ : {a.init} (neuf : {sorted({k.split('.')[0] for k in r_.missing_keys})})", flush=True)
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=0.01); sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
@@ -284,7 +294,8 @@ def main():
         cd = cond_of(cmd, prop, tch, t, k)
         if a.chain:
             pl, f, o, (AF, AB, SN) = m.roll(Z[:, t], cmd, prop, tch, t, k, zero_flow=it <= a.warm, aud=au[:, t] if a.audio else None, sens=Zs[:, :, t] if a.senses else None); pr = pl[-1]
-            loss = sum(F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1) for j, q in enumerate(pl)) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
+            lw = m.last_lw if a.self_hand else None
+            loss = (sum((F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum() / lw[:, j].sum() for j, q in enumerate(pl)) if a.self_hand else sum(F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
             if a.senses: loss = loss + a.sens_w * sum(F.smooth_l1_loss(x, Zs[:, :, t + j + 1], beta=0.1) for j, x in enumerate(SN)) / k
             if a.senses and a.sens_nce > 0:
                 for j, x in enumerate(SN):
@@ -301,7 +312,7 @@ def main():
         if it % 250 == 0:
             log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s")
         if it % a.eval_every == 0 or it == a.steps:
-            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head), it=it, base=a.ckpt), a.out)
+            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand), it=it, base=a.ckpt), a.out)
     log(f"total {time.time() - t_:.0f}s")
 
 
