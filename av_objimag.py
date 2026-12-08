@@ -253,6 +253,7 @@ def main():
     p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) ; 2 = pareil avec la part de « chose » relative à la plus nette de l'image ; 3 = pareil avec un facteur qui sature (tout ce qui est nettement plus « chose » que le fond fait son pas entier) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
     p.add_argument("--move", type=int, default=0, help="1 = un 2e nombre par groupe et par pas, « ça bouge maintenant » (scène + sens imaginés), qui relève le frein « chose » vers 1 (6 déc. 2026) ; avec --anchor 2")
+    p.add_argument("--grp_w", type=int, default=0, help="1 = perte comptée PAR CHOSE : chaque case cible pèse l'inverse de la taille de son groupe (ses groupes, lus sur le vrai latent cible), normalisé par image")
     p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
     p.add_argument("--head", type=int, default=0, help="1 = tête « bouge × direction » : à chaque pas, correction de direction + « bouge » par groupe (scène + sens imaginés), ajouté en logit au frein « chose » (7 déc. 2026) ; 2 = « bouge » remplace le frein (contrôle : départ depuis la sonde, av_head_init.py) ; avec --anchor 2")
     p.add_argument("--init_baby", type=int, default=0, help="1 = part du module d'imagination déjà appris DANS le bébé (--ckpt)")
@@ -295,7 +296,11 @@ def main():
         if a.chain:
             pl, f, o, (AF, AB, SN) = m.roll(Z[:, t], cmd, prop, tch, t, k, zero_flow=it <= a.warm, aud=au[:, t] if a.audio else None, sens=Zs[:, :, t] if a.senses else None); pr = pl[-1]
             lw = m.last_lw if a.self_hand else None
-            loss = (sum((F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum() / lw[:, j].sum() for j, q in enumerate(pl)) if a.self_hand else sum(F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
+            if a.grp_w:                                   # PAR CHOSE, pas par case (8 déc. 2026 ; av_share_diag : l'objet qui bouge = 0.7 % des cases, 1.2 % de la perte) : chaque case de la CIBLE pèse l'inverse de la taille
+                with torch.no_grad():                     # de son groupe (ses propres groupes, lus sur le vrai latent cible ; Σ A² ≈ 1 / taille) -> un objet de 3 cases pèse autant que le fond ; normalisé par image
+                    ut = F.normalize(m.proj(torch.stack([Z[:, t + j + 1] for j in range(k)], 1)), dim=-1); gw_ = (torch.softmax(m.ps.exp() * (ut @ ut.transpose(2, 3)), -1) ** 2).sum(-1)   # (B, k, npf)
+                lw = gw_ * lw if lw is not None else gw_
+            loss = (sum(((F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum(1) / lw[:, j].sum(1)).mean() for j, q in enumerate(pl)) if lw is not None else sum(F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
             if a.senses: loss = loss + a.sens_w * sum(F.smooth_l1_loss(x, Zs[:, :, t + j + 1], beta=0.1) for j, x in enumerate(SN)) / k
             if a.senses and a.sens_nce > 0:
                 for j, x in enumerate(SN):
