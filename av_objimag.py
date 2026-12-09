@@ -253,6 +253,8 @@ def main():
     p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) ; 2 = pareil avec la part de « chose » relative à la plus nette de l'image ; 3 = pareil avec un facteur qui sature (tout ce qui est nettement plus « chose » que le fond fait son pas entier) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
     p.add_argument("--move", type=int, default=0, help="1 = un 2e nombre par groupe et par pas, « ça bouge maintenant » (scène + sens imaginés), qui relève le frein « chose » vers 1 (6 déc. 2026) ; avec --anchor 2")
+    p.add_argument("--chg_w", type=float, default=0.0, help="p > 0 = les cases qui ont VRAIMENT changé comptent plus (9 déc. 2026 ; av_alpha_diag : la perte récompense le vrai déplacement mais faiblement, sur ~1 % des cases) : chaque case cible pèse (son vrai changement latent, horloge retirée, moyenné comme --tavg, rapporté à la moyenne de l'image) ** p, borné à 20")
+    p.add_argument("--mag_w", type=float, default=0.0, help="> 0 = AUTANT DE CHANGEMENT IMAGINÉ QUE RÉEL (idée user : rester en place doit coûter plus cher que s'éloigner) : coût quand une case a vraiment changé (au-delà du changement médian de l'image = tremblement) et que l'imaginée a moins changé ; à sens unique, sans regarder la direction")
     p.add_argument("--tavg", type=int, default=0, help="n > 1 = CIBLES MOYENNÉES (9 déc. 2026, idée user ; av_avg_diag : le tremblement d'un objet au repos est du hasard d'une image à l'autre, la moyenne de n images le divise par √n sans toucher au signal) : chaque pas vise la moyenne des n vrais latents suivants (moins en fin de film)")
     p.add_argument("--grp_w", type=int, default=0, help="1 = perte comptée PAR CHOSE : chaque case cible pèse l'inverse de la taille de son groupe (ses groupes, lus sur le vrai latent cible), normalisé par image")
     p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
@@ -301,7 +303,15 @@ def main():
                 with torch.no_grad():                     # de son groupe (ses propres groupes, lus sur le vrai latent cible ; Σ A² ≈ 1 / taille) -> un objet de 3 cases pèse autant que le fond ; normalisé par image
                     ut = F.normalize(m.proj(torch.stack([Z[:, t + j + 1] for j in range(k)], 1)), dim=-1); gw_ = (torch.softmax(m.ps.exp() * (ut @ ut.transpose(2, 3)), -1) ** 2).sum(-1)   # (B, k, npf)
                 lw = gw_ * lw if lw is not None else gw_
+            if a.chg_w > 0 or a.mag_w > 0:                # vrai changement de chaque case cible, dans les latents seulement : cible dé-datée (moyennée) contre le départ dé-daté (moyenne des images déjà vues)
+                with torch.no_grad():
+                    n_ = max(a.tavg, 1); ckd = m.clock.detach(); Dz = Z - ckd[None]; ckT = torch.stack([ckd[i:i + n_].mean(0) for i in range(T)]); ref = Dz[:, max(0, t - n_ + 1):t + 1].mean(1)
+                    chg = torch.stack([(Dz[:, t + j + 1:t + j + 1 + n_].mean(1) - ref).abs().mean(-1) for j in range(k)], 1)                       # (B, k, npf)
+                if a.chg_w > 0: cw_ = (chg / chg.mean(-1, keepdim=True).clamp_min(1e-6)).clamp(max=20.0) ** a.chg_w; lw = cw_ * lw if lw is not None else cw_
             loss = (sum(((F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum(1) / lw[:, j].sum(1)).mean() for j, q in enumerate(pl)) if lw is not None else sum(F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
+            if a.mag_w > 0:
+                need = (chg - chg.median(-1, keepdim=True).values).clamp_min(0); hw_ = m.last_lw if a.self_hand else torch.ones_like(chg)
+                loss = loss + a.mag_w * sum(((need[:, j] - ((q - ckT[t + j + 1]) - ref).abs().mean(-1)).clamp_min(0) * hw_[:, j]).mean() for j, q in enumerate(pl)) / k
             if a.senses: loss = loss + a.sens_w * sum(F.smooth_l1_loss(x, Zs[:, :, t + j + 1], beta=0.1) for j, x in enumerate(SN)) / k
             if a.senses and a.sens_nce > 0:
                 for j, x in enumerate(SN):
