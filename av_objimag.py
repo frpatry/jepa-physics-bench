@@ -258,6 +258,7 @@ def main():
     p.add_argument("--tavg", type=int, default=0, help="n > 1 = CIBLES MOYENNÉES (9 déc. 2026, idée user ; av_avg_diag : le tremblement d'un objet au repos est du hasard d'une image à l'autre, la moyenne de n images le divise par √n sans toucher au signal) : chaque pas vise la moyenne des n vrais latents suivants (moins en fin de film)")
     p.add_argument("--grp_w", type=int, default=0, help="1 = perte comptée PAR CHOSE : chaque case cible pèse l'inverse de la taille de son groupe (ses groupes, lus sur le vrai latent cible), normalisé par image")
     p.add_argument("--exam0", type=int, default=0, help="1 = examen au pas 0, avant tout entraînement ; 2 = cet examen seulement, puis fin")
+    p.add_argument("--chg_floor", type=int, default=0, help="1 = le poids --chg_w ne descend pas sous 1 (9 déc. 2026 : sans plancher, les cases qui n'ont pas changé pèsent presque zéro et l'objet immobile dérive gratuitement)")
     p.add_argument("--chg_nohand", type=int, default=0, help="1 = le surpoids --chg_w ne s'applique pas aux cases où il sent sa main (9 déc. 2026 : ces cases changent le plus, le surpoids leur rendait le poids que --self_hand leur retire)")
     p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
     p.add_argument("--head", type=int, default=0, help="1 = tête « bouge × direction » : à chaque pas, correction de direction + « bouge » par groupe (scène + sens imaginés), ajouté en logit au frein « chose » (7 déc. 2026) ; 2 = « bouge » remplace le frein (contrôle : départ depuis la sonde, av_head_init.py) ; avec --anchor 2")
@@ -313,6 +314,7 @@ def main():
                     chg = torch.stack([(Dz[:, t + j + 1:t + j + 1 + n_].mean(1) - ref).abs().mean(-1) for j in range(k)], 1)                       # (B, k, npf)
                 if a.chg_w > 0:
                     cw_ = (chg / chg.mean(-1, keepdim=True).clamp_min(1e-6)).clamp(max=20.0) ** a.chg_w
+                    if a.chg_floor: cw_ = cw_.clamp_min(1.0)                                                       # plancher : une case qui n'a pas changé garde son poids normal (sinon y dériver ne coûte rien)
                     if a.chg_nohand and lw is not None: cw_ = torch.where(lw < 0.999, torch.ones_like(cw_), cw_)   # pas de surpoids là où il sent sa main (sinon il annule le ×0.1 de --self_hand)
                     lw = cw_ * lw if lw is not None else cw_
             loss = (sum(((F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum(1) / lw[:, j].sum(1)).mean() for j, q in enumerate(pl)) if lw is not None else sum(F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
