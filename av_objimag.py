@@ -253,6 +253,7 @@ def main():
     p.add_argument("--blur", type=int, default=0, help="1 = flou libre par case et par pas, sans déplacement (5 déc. 2026) ; --chain 1")
     p.add_argument("--anchor", type=int, default=0, help="1 = fond ancré + groupes nets (5 déc. 2026) ; 2 = pareil avec la part de « chose » relative à la plus nette de l'image ; 3 = pareil avec un facteur qui sature (tout ce qui est nettement plus « chose » que le fond fait son pas entier) : déplacement × « chose », borné par pas, moyenne de groupe sur les « choses » seulement ; --chain 1")
     p.add_argument("--move", type=int, default=0, help="1 = un 2e nombre par groupe et par pas, « ça bouge maintenant » (scène + sens imaginés), qui relève le frein « chose » vers 1 (6 déc. 2026) ; avec --anchor 2")
+    p.add_argument("--tavg", type=int, default=0, help="n > 1 = CIBLES MOYENNÉES (9 déc. 2026, idée user ; av_avg_diag : le tremblement d'un objet au repos est du hasard d'une image à l'autre, la moyenne de n images le divise par √n sans toucher au signal) : chaque pas vise la moyenne des n vrais latents suivants (moins en fin de film)")
     p.add_argument("--grp_w", type=int, default=0, help="1 = perte comptée PAR CHOSE : chaque case cible pèse l'inverse de la taille de son groupe (ses groupes, lus sur le vrai latent cible), normalisé par image")
     p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
     p.add_argument("--head", type=int, default=0, help="1 = tête « bouge × direction » : à chaque pas, correction de direction + « bouge » par groupe (scène + sens imaginés), ajouté en logit au frein « chose » (7 déc. 2026) ; 2 = « bouge » remplace le frein (contrôle : départ depuis la sonde, av_head_init.py) ; avec --anchor 2")
@@ -292,7 +293,7 @@ def main():
         b1, b2 = S.next(), S.next(); b = {k_: torch.cat([b1[k_], b2[k_]]) for k_ in b1}; hc = b["TOUCH"].abs().sum((1, 2)) > 0
         ic, in_ = torch.where(hc)[0], torch.where(~hc)[0]; nc = min(len(ic), int(round(a.contact * a.bs))); pick = torch.cat([ic[torch.randperm(len(ic))[:nc]], in_[torch.randperm(len(in_))[:a.bs - nc]]])
         Z, cmd, prop, tch, Zs = latents({k_: x[pick] for k_, x in b.items()}); Za = Zs[:, 0]; au = Za[:, :] if a.audio else None; k = int(rng.choice(a.kmax, p=kp_)) + 1; t = int(rng.integers(3, T - k))
-        cd = cond_of(cmd, prop, tch, t, k)
+        cd = cond_of(cmd, prop, tch, t, k); ZT = torch.stack([Z[:, i:i + a.tavg].mean(1) for i in range(T)], 1) if a.tavg > 1 else Z
         if a.chain:
             pl, f, o, (AF, AB, SN) = m.roll(Z[:, t], cmd, prop, tch, t, k, zero_flow=it <= a.warm, aud=au[:, t] if a.audio else None, sens=Zs[:, :, t] if a.senses else None); pr = pl[-1]
             lw = m.last_lw if a.self_hand else None
@@ -300,7 +301,7 @@ def main():
                 with torch.no_grad():                     # de son groupe (ses propres groupes, lus sur le vrai latent cible ; Σ A² ≈ 1 / taille) -> un objet de 3 cases pèse autant que le fond ; normalisé par image
                     ut = F.normalize(m.proj(torch.stack([Z[:, t + j + 1] for j in range(k)], 1)), dim=-1); gw_ = (torch.softmax(m.ps.exp() * (ut @ ut.transpose(2, 3)), -1) ** 2).sum(-1)   # (B, k, npf)
                 lw = gw_ * lw if lw is not None else gw_
-            loss = (sum(((F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum(1) / lw[:, j].sum(1)).mean() for j, q in enumerate(pl)) if lw is not None else sum(F.smooth_l1_loss(q, Z[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
+            loss = (sum(((F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1, reduction="none").mean(-1) * lw[:, j]).sum(1) / lw[:, j].sum(1)).mean() for j, q in enumerate(pl)) if lw is not None else sum(F.smooth_l1_loss(q, ZT[:, t + j + 1], beta=0.1) for j, q in enumerate(pl))) / k + a.still_w * f.abs().mean() / k + a.thing_w * o.mean()
             if a.senses: loss = loss + a.sens_w * sum(F.smooth_l1_loss(x, Zs[:, :, t + j + 1], beta=0.1) for j, x in enumerate(SN)) / k
             if a.senses and a.sens_nce > 0:
                 for j, x in enumerate(SN):
