@@ -257,6 +257,7 @@ def main():
     p.add_argument("--mag_w", type=float, default=0.0, help="> 0 = AUTANT DE CHANGEMENT IMAGINÉ QUE RÉEL (idée user : rester en place doit coûter plus cher que s'éloigner) : coût quand une case a vraiment changé (au-delà du changement médian de l'image = tremblement) et que l'imaginée a moins changé ; à sens unique, sans regarder la direction")
     p.add_argument("--tavg", type=int, default=0, help="n > 1 = CIBLES MOYENNÉES (9 déc. 2026, idée user ; av_avg_diag : le tremblement d'un objet au repos est du hasard d'une image à l'autre, la moyenne de n images le divise par √n sans toucher au signal) : chaque pas vise la moyenne des n vrais latents suivants (moins en fin de film)")
     p.add_argument("--grp_w", type=int, default=0, help="1 = perte comptée PAR CHOSE : chaque case cible pèse l'inverse de la taille de son groupe (ses groupes, lus sur le vrai latent cible), normalisé par image")
+    p.add_argument("--exam0", type=int, default=0, help="1 = examen au pas 0, avant tout entraînement ; 2 = cet examen seulement, puis fin")
     p.add_argument("--chg_nohand", type=int, default=0, help="1 = le surpoids --chg_w ne s'applique pas aux cases où il sent sa main (9 déc. 2026 : ces cases changent le plus, le surpoids leur rendait le poids que --self_hand leur retire)")
     p.add_argument("--self_hand", type=int, default=0, help="1 = il n'imagine plus sa main avec ses yeux : les grains là où il la SENT suivent le geste, hors tête de déplacement, et ces cases pèsent 10× moins dans la perte")
     p.add_argument("--head", type=int, default=0, help="1 = tête « bouge × direction » : à chaque pas, correction de direction + « bouge » par groupe (scène + sens imaginés), ajouté en logit au frein « chose » (7 déc. 2026) ; 2 = « bouge » remplace le frein (contrôle : départ depuis la sonde, av_head_init.py) ; avec --anchor 2")
@@ -289,6 +290,8 @@ def main():
 
     exam = build_exam(m, latents, wkw, sc, T, nP, P_, npf, a.n_eval, a.kmax, a.chain, a.audio, a.senses, log, t_)
 
+    if a.exam0: exam("au pas 0 (avant tout entraînement)")
+    if a.exam0 == 2: return
     S = Stream(0, a.bs, a.workers, 0.0, wkw=dict(wkw)); S.stage = "0e"; ma = None
     kp_ = np.arange(1, a.kmax + 1, dtype=float) ** a.long_pow; kp_ /= kp_.sum()                       # horizons LONGS tirés plus souvent (plus gros déplacements = signal plus fort)
     for it in range(1, a.steps + 1):
