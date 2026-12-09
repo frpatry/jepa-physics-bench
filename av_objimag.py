@@ -115,7 +115,7 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
             aw = torch.softmax(hf @ s.sens_q.t() / math.sqrt(hf.size(-1)), 1); pool = torch.einsum("bns,bnh->bsh", aw, hf); hm = hf.mean(1)
             sens = torch.stack([s.sens_out[i](torch.cat([pool[:, i], hm], -1)) for i in range(3)], 1); SN.append(sens)   # ouïe, toucher, bras imaginés de t+j
         if s.audio: AF.append(s.aud_full(hf.mean(1))); AB.append(s.aud_body(torch.cat([g, pr], -1))); aud = AF[-1]
-        if o is None: o = torch.sigmoid(s.objh(hf)).squeeze(-1); w = torch.exp(s.beta * o); bgw = (1 - o).unsqueeze(-1); fill = (bgw * C).sum(1, keepdim=True) / bgw.sum(1, keepdim=True).clamp_min(1e-3) + s.fill
+        if o is None: o = torch.sigmoid(s.objh(hf)).squeeze(-1); w = torch.exp(s.beta * o); w = s.w_hook(w) if getattr(s, "w_hook", None) is not None else w; bgw = (1 - o).unsqueeze(-1); fill = (bgw * C).sum(1, keepdim=True) / bgw.sum(1, keepdim=True).clamp_min(1e-3) + s.fill
         if not zero_flow:
             fl = s.flow(hf)
             if s.head: mi = torch.cat([hf, sens.detach().flatten(1).unsqueeze(1).expand(-1, n, -1)], -1) if s.senses else hf; ho = s.hd(mi); fl = fl + ho[..., :2]; gl = s.hdl(mi) + ho[..., 2:]
