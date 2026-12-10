@@ -228,6 +228,7 @@ def snd_report(L, Hh, log, ks=("ah", "ar", "a0", "pj", "pjr"), nom="OUÏE"):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--episodes", type=int, default=60); p.add_argument("--diag", type=int, default=30)
+    p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
     p.add_argument("--plan_steps", type=int, default=12, help="gestes par épisode (12 = comme à T=16)");
     p.add_argument("--propose", type=int, default=0, help="GESTES MANQUANTS (bébé entraîné avec --goal_w) : 1 = la tête propose les gestes vers l'image-but "
@@ -921,6 +922,32 @@ def main():
                                             tpj=((th_ - cost.tref[None]) * cost.tdir[None]).sum(-1).cpu().numpy(), tpjr=((tr_ - cost.tref[None]) * cost.tdir[None]).sum(-1).cpu().numpy(), ep=ep, mv=np.array(mv_), ah=ah_.half().cpu().numpy(), pj=((ah_ - cost.sref[None]) * cost.sdir[None]).sum(-1).cpu().numpy(), pjr=((ar_ - cost.sref[None]) * cost.sdir[None]).sum(-1).cpu().numpy(), ar=ar_.half().cpu().numpy(), a0=cost.heard(torch.zeros_like(cand[:1])).half().cpu().numpy(),
                                             cand=cand.cpu().numpy(), rel=(env.P - env.Hp).astype(np.float32), gap=(float(np.linalg.norm(env.P - env.Hp)) - env.rc - env.Rh) * H))
                     el = seg[c_.argsort()[:max(4, a.pop // 8)]]; mu_, sd_ = el.mean(0), el.std(0) + 0.01
+                if a.autopsy and (env.t - a.plan_c) % a.autopsy == 0:    # AUTOPSIE (10 déc. 2026) : SON coût pour des plans connus, et leur effet réel (l'oracle = instrument, il ne joue pas)
+                    Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
+                    try:
+                        def play_(pl, more=0):
+                            e2 = copy.deepcopy(env); out = []
+                            for ac in pl: e2.step(ac, render=False)
+                            out.append((e2.coverage(), e2.dist(), float(np.linalg.norm(e2.P - env.P)) * H, float(np.linalg.norm(e2.P - e2.g)) * H))
+                            for j in range(more):
+                                e2.step(oracle(e2), render=False)
+                                if (j + 1) % Hh == 0: out.append((e2.coverage(), e2.dist(), float(np.linalg.norm(e2.P - env.P)) * H, float(np.linalg.norm(e2.P - e2.g)) * H))
+                            return out
+                        e2 = copy.deepcopy(env); orc = []
+                        for _ in range(Hh): ac = oracle(e2); orc.append(ac); e2.step(ac, render=False)
+                        ch_ = mu_.repeat_interleave(rep, 0)[:Hh].cpu().numpy(); u_ = (env.g - env.P) / (np.linalg.norm(env.g - env.P) + 1e-6); hd_ = (env.P - env.Hp) / (np.linalg.norm(env.P - env.Hp) + 1e-6)
+                        PL = {"rester": np.zeros((Hh, 2), np.float32), "son plan choisi": ch_, "oracle (contourner, pousser)": np.array(orc, np.float32),
+                              "main droit sur le T": np.tile(hd_ * 0.03, (Hh, 1)).astype(np.float32), "main qui s'éloigne du T": np.tile(-hd_ * 0.03, (Hh, 1)).astype(np.float32),
+                              "main vers le but": np.tile(np.clip((env.g - env.Hp) / Hh, -VMAX, VMAX), (Hh, 1)).astype(np.float32)}
+                    finally: env.X, env.XN = Xk
+                    cs_ = cost(torch.from_numpy(np.stack(list(PL.values()))).float().to(dev)).float().cpu().numpy(); c1_ = c_.float().cpu().numpy()
+                    print(f"   AUTOPSIE geste {env.t - a.plan_c} | couverture {env.coverage():.0%}, T à {np.linalg.norm(env.P - env.g) * H:.1f} px du but, bord de main à {(np.linalg.norm(env.P - env.Hp) - env.rc - env.Rh) * H:.1f} px du T, main à {np.linalg.norm(env.Hp - env.g) * H:.1f} px du centre du but, côté {'but' if (env.Hp - env.P) @ u_ > 0 else 'opposé au but'} | ses {len(c1_)} derniers plans essayés : coût min {c1_.min():.4f} médiane {np.median(c1_):.4f}", flush=True)
+                    Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
+                    try:
+                        for (k_, pl), cc in zip(PL.items(), cs_):
+                            r_ = play_(pl, 2 * Hh if k_.startswith("oracle") else 0)
+                            print(f"      {k_:>30s} | SON coût {cc:.4f} ({cc / cs_[0]:5.2f} × rester) | pour de vrai après {Hh} gestes : couverture {r_[0][0]:.0%}, T déplacé de {r_[0][2]:.1f} px, à {r_[0][3]:.1f} px du but" + ("".join(f" ; après {(i + 1) * Hh} gestes : {x[0]:.0%}, à {x[3]:.1f} px" for i, x in enumerate(r_) if i > 0)), flush=True)
+                    finally: env.X, env.XN = Xk
                 act = mu_[0].cpu().numpy()
                 if rec is not None:                                      # ANIMATION : où le bébé IMAGINE que tout sera à la fin de son plan
                     plan = mu_.repeat_interleave(rep, 0)[:Hh]; gh = cost(plan[None], raw=True)[0].cpu().numpy()
