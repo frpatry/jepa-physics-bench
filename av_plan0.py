@@ -650,6 +650,7 @@ def main():
                 print(f"      {lo_:>2d}–{hi_:<2d} px | {int(q_.sum()):6d} | {ye_[q_].mean():4.0%} | {au_(ye_[q_], pe_[q_]):.2f} | {hz} | {pe_[q_ & ye_].mean() if (q_ & ye_).any() else float('nan'):.2f} / {pe_[q_ & ~ye_].mean():.2f}", flush=True)
     # ---------- 3 & 4 : épisodes
     def imag_cost(env, Hh):
+        Hh = min(Hh, T - 1)                                                # PLAN PLUS LONG QUE LA FENÊTRE (--real_wm) : ici Hh = ce qui tient dans la fenêtre ; le plan entier est joué, son œil en voit les T dernières images
         s0 = max(0, env.t + Hh - (T - 1)) if a.slide else 0                # FENÊTRE : ses T dernières images, avec la place pour imaginer Hh images
         t = env.t - s0; b1 = env.batch(s0, nohand=not a.see_hand); tok, cmd0 = to_tok0(b1, st, v, P_, dev); EX = env.X if a.see_hand else env.XN   # ce qu'il VOIT
         ci = torch.from_numpy(np.where(fr <= t)[0]).to(dev)[None]
@@ -732,10 +733,14 @@ def main():
         def gcost(zi, hh, cand=None):           # zi (K, npf, dR) imaginé à t+hh -> écart au but, sur les cases qui doivent changer
             if a.goal_hand == 2 and cand is not None:   # BUT AVEC MA MAIN LÀ OÙ ELLE SERA (10 déc. 2026) : image-but redessinée par plan, la main (sentie par le bras + gestes du plan) suit le trajet du plan -> la main s'annule, reste le T
                 K_ = len(zi); cu_ = np.cumsum(cand.cpu().numpy(), 1); h0_ = env.PROP[env.t, :2]; Xg_ = np.repeat(EX[s0:s0 + T][None], K_, 0).copy()
+                ov_ = max(0, t + cu_.shape[1] - (T - 1))                       # plan plus long que la fenêtre : la fenêtre du but glisse pareil
                 for k_ in range(K_):
-                    for j_ in range(1, T - t): Xg_[k_, t + j_] = env.frame(env.g, np.clip(h0_ + cu_[k_, min(j_, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.g_ang)
+                    for i_ in range(T):
+                        q_ = i_ + ov_
+                        if q_ > t: Xg_[k_, i_] = env.frame(env.g, np.clip(h0_ + cu_[k_, min(q_ - t, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.g_ang)
+                        elif ov_: Xg_[k_, i_] = EX[s0 + q_]
                 bg_ = {k_: x_.expand(K_, *x_.shape[1:]).clone() for k_, x_ in b1.items()}; bg_["X"] = torch.from_numpy((Xg_ * 255).round().astype(np.uint8))
-                vr_ = torch.from_numpy(np.where((fr <= t + hh) & (md == 0))[0]).to(dev)[None].expand(K_, -1)
+                vr_ = torch.from_numpy(np.where((fr <= min(t + hh, T - 1)) & (md == 0))[0]).to(dev)[None].expand(K_, -1)
                 with torch.no_grad():
                     tg_, _ = to_tok0(bg_, st, v, P_, dev); zga_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)
                 if zi.dim() == 4:                 # --gh_mode 2 : TOUTES les cases, à CHAQUE pas du plan (arriver tôt vaut mieux qu'arriver tard ; jeter l'objet hors des cases « à changer » ne paie plus)
@@ -765,7 +770,7 @@ def main():
                 return (e_ * keep).sum(-1) / keep.sum(-1).clamp_min(1)
             return e_[:, gmask].mean(-1)
         def cost(cand, raw=False):              # cand (K, Hh, 2) gestes bruts -> distance objet–cible IMAGINÉE à t+Hh
-            K = len(cand); cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand / 0.05
+            K = len(cand); cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand[:, :Hh] / 0.05
             if a.real_wm and a.goal_img and phase != 1 and not raw:   # --real_wm : le plan est JOUÉ (copies du monde), son œil voit la vraie scène à t+Hh, son juge la note
                 Xk = env.X; env.X = np.zeros(0, np.float32); Xf = []    # (copies légères : les images du passé ne sont pas recopiées)
                 try:
@@ -775,7 +780,9 @@ def main():
                         Xf.append(f_)
                 finally: env.X = Xk
                 bK = {k: x.expand(K, *x.shape[1:]).clone() for k, x in b1.items()}
-                bK["X"][:, t + 1:t + 1 + Hh] = torch.from_numpy((np.array(Xf) * 255).round().astype(np.uint8))
+                Xf = torch.from_numpy((np.array(Xf) * 255).round().astype(np.uint8))
+                if Xf.size(1) > Hh: bK["X"] = torch.cat([bK["X"][:, :t + 1], Xf.to(bK["X"].device)], 1)[:, -T:]   # plan plus long que la fenêtre : les T dernières images (passé récent + futur joué), sans trou
+                else: bK["X"][:, t + 1:t + 1 + Hh] = Xf
                 vr = torch.from_numpy(np.where((fr <= t + Hh) & (md == 0))[0]).to(dev)[None].expand(K, -1)
                 with torch.no_grad():
                     tkr, _ = to_tok0(bK, st, v, P_, dev)
@@ -816,7 +823,7 @@ def main():
             else: c_ = (r_[..., slice(0, 2) if a.task in ("objet", "pusht") else slice(2, 4)] - gt).norm(dim=-1)   # objet (pousser) ou MAIN (atteindre, toucher)
             return c_.mean(1)
         def traj(plan):                         # plan (Hh, 2) -> positions IMAGINÉES (Hh, 4) à t+1 .. t+Hh (une requête par horizon)
-            cmd = cmd0.expand(Hh, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = plan[None] / 0.05
+            cmd = cmd0.expand(Hh, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = plan[None, :Hh] / 0.05
             with torch.no_grad():
                 r_ = torch.cat([read(z_) for z_ in chain(1, cmd[:1])]) if a.chain else read(imagine(ctx.expand(Hh, -1, -1), tis, cmd, ci.expand(Hh, -1)))
                 if rb is not None and a.hand_sense == "bras": r_ = r_.clone(); r_[:, 2:4] = rb(imagine(ctx.expand(Hh, -1, -1), tib, cmd, ci.expand(Hh, -1))[:, 0])
@@ -833,11 +840,11 @@ def main():
         sn_c = {}
         def heard(cand, i0=nv):                 # SON ouïe imaginée (le bébé) à t+1 .. t+Hh pour chaque plan : (K, Hh, d) ; i0 = ic : son TOUCHER imaginé
             if om is not None and getattr(om, "senses", 0):                 # module à TOUS LES SENS : l'ouïe / le toucher imaginés viennent de la scène imaginée pas à pas
-                K = len(cand); cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand / 0.05
+                K = len(cand); cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand[:, :Hh] / 0.05
                 with torch.no_grad():
                     SN = om.roll(zt.float().expand(K, -1, -1), cmd, tok[:, nv + 2 * T:, :4].expand(K, -1, -1), tok[:, nv + T:nv + 2 * T, :8].expand(K, -1, -1), t, Hh, sens=sens_now(K))[3][2]
                 return torch.stack(SN, 1)[:, :, 0 if i0 == nv else 1]
-            K = len(cand); tia = torch.arange(i0 + t + 1, i0 + t + Hh + 1, device=dev)[:, None]; cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand / 0.05
+            K = len(cand); tia = torch.arange(i0 + t + 1, i0 + t + Hh + 1, device=dev)[:, None]; cmd = cmd0.expand(K, -1, -1).clone(); cmd[:, t + 1:] = 0; cmd[:, t + 1:t + 1 + Hh] = cand[:, :Hh] / 0.05
             with torch.no_grad(): return imagine(ctx.expand(K * Hh, -1, -1), tia.repeat(K, 1), cmd.repeat_interleave(Hh, 0), ci.expand(K * Hh, -1))[:, 0].float().view(K, Hh, -1)[..., :d]
         cost.heard, cost.s0, cost.sdir, cost.sref, cost.tdir, cost.tref = heard, s0, sdir, sref, tdir, tref
         cost.traj, cost.now, cost.phase, cost.sub, cost.gt = traj, now, phase, sub, gt
