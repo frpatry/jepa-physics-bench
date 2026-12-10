@@ -228,6 +228,7 @@ def snd_report(L, Hh, log, ks=("ah", "ar", "a0", "pj", "pjr"), nom="OUÏE"):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--episodes", type=int, default=60); p.add_argument("--diag", type=int, default=30)
+    p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
     p.add_argument("--plan_steps", type=int, default=12, help="gestes par épisode (12 = comme à T=16)");
@@ -898,10 +899,16 @@ def main():
                 if a.propose == 1:                                   # la recherche PART de la proposition (moyenne par segment), plus resserrée
                     pr_ = propose(env); pr_ = torch.cat([pr_, pr_[-1:].expand(max(0, Hh - len(pr_)), -1)])[:Hh]
                     mu_ = torch.stack([pr_[i * rep:(i + 1) * rep].mean(0) for i in range(K)]); sd_ = torch.full((K, 2), 0.04, device=dev)
+                kp_ = getattr(env, "_keep", None) if a.plan_best else None; bc_, bp_ = float("inf"), None   # --plan_best : il garde son meilleur plan d'un geste à l'autre
+                if kp_ is not None:
+                    kp_ = torch.cat([kp_[1:], kp_[-1:].expand(max(1, Hh - len(kp_) + 1), -1)])[:Hh]; mu_ = torch.stack([kp_[i * rep:(i + 1) * rep].mean(0) for i in range(K)])
                 for it_ in range(a.iters):
                     seg = (mu_ + sd_ * torch.randn(a.pop, K, 2, device=dev)).clamp(-VMAX, VMAX)
                     if a.propose == 1 and it_ == 0: seg[0] = mu_                 # la proposition elle-même est jugée
-                    cand = seg.repeat_interleave(rep, 1)[:, :Hh]; c_ = cost(cand)
+                    cand = seg.repeat_interleave(rep, 1)[:, :Hh]
+                    if kp_ is not None and it_ == 0: cand = cand.clone(); cand[0] = kp_; seg[0] = mu_   # la suite de son plan précédent est rejugée telle quelle
+                    c_ = cost(cand)
+                    if a.plan_best and float(c_.min()) < bc_: bc_ = float(c_.min()); bp_ = cand[c_.argmin()].clone()
                     if a.reach_diag and it_ == 0 and (env.t - a.plan_c) % 5 == 0:    # PORTÉE : parmi les plans du 1er tirage, combien toucheraient VRAIMENT l'objet ? son coût le voit-il ?
                         tc_ = []
                         Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
@@ -959,6 +966,7 @@ def main():
                             print(f"      {k_:>30s} | SON coût {cc:.4f} ({cc / cs_[0]:5.2f} × rester) | pour de vrai après {Hh} gestes : couverture {r_[0][0]:.0%}, T déplacé de {r_[0][2]:.1f} px, à {r_[0][3]:.1f} px du but" + ("".join(f" ; après {(i + 1) * Hh} gestes : {x[0]:.0%}, à {x[3]:.1f} px" for i, x in enumerate(r_) if i > 0)), flush=True)
                     finally: env.X, env.XN = Xk
                 act = mu_[0].cpu().numpy()
+                if a.plan_best and bp_ is not None: act = bp_[0].cpu().numpy(); env._keep = bp_   # il joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs)
                 if rec is not None:                                      # ANIMATION : où le bébé IMAGINE que tout sera à la fin de son plan
                     plan = mu_.repeat_interleave(rep, 0)[:Hh]; gh = cost(plan[None], raw=True)[0].cpu().numpy()
                     imt = cost.traj(plan).cpu().numpy(); e3 = copy.deepcopy(env); ret = []           # le plan : IMAGINÉ pas à pas vs EXÉCUTÉ (copie du monde)
