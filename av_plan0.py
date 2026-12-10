@@ -232,7 +232,7 @@ def main():
     p.add_argument("--plan_commit", type=int, default=1, help="avec --plan_best 1 : nombre de gestes du plan choisi joués avant de replanifier (1 = replanifie à chaque geste)")
     p.add_argument("--gh_alpha", type=float, default=1.0, help="--goal_hand 2 : part du trajet commandé que fait la main dans l'image-but"); p.add_argument("--gh_arm", type=int, default=0, help="--goal_hand 2 : 1 = main du but là où son bras imaginé la sent")
     p.add_argument("--rank_diag", type=int, default=0, help="avec --autopsy (sans --real_wm) : à chaque relevé, 128 plans au hasard notés par son coût IMAGINÉ selon plusieurs façons de traiter la main, comparés au coût vu dans le vrai monde")
-    p.add_argument("--plan_avg", type=int, default=0, help="avec --plan_best 1 : 1 = joue le chemin MOYEN des meilleurs plans ; 2 = moyenne de tous les plans essayés pondérée par leur note (--avg_t = largeur)"); p.add_argument("--avg_t", type=float, default=0.5)
+    p.add_argument("--plan_avg", type=int, default=0, help="avec --plan_best 1 : 1 = joue le chemin MOYEN des meilleurs plans ; 2 = moyenne de tous les plans essayés pondérée par leur note (--avg_t = largeur)"); p.add_argument("--avg_t", type=float, default=0.5); p.add_argument("--avg_f", type=int, default=16, help="--plan_avg 3 : nombre de premiers morceaux comparés"); p.add_argument("--avg_m", type=int, default=16, help="--plan_avg 3 : nombre de suites par premier morceau")
     p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
@@ -1025,9 +1025,16 @@ def main():
                 if a.plan_avg == 1 and a.plan_best: bp_ = mu_.repeat_interleave(rep, 0)[:Hh].clone()   # --plan_avg 1 : le chemin MOYEN des meilleurs plans (idée user : la moyenne gomme le flou des plans longs)
                 elif a.plan_avg == 2 and a.plan_best:                                                  # --plan_avg 2 : moyenne de TOUS les plans essayés, pondérée par leur note de fin
                     ca_, cv_ = torch.cat(AC_), torch.cat(AV_); w_ = torch.softmax(-(cv_ - cv_.min()) / (cv_.std() * a.avg_t + 1e-9), 0); bp_ = (w_[:, None, None] * ca_.float()).sum(0).to(ca_.dtype)
+                elif a.plan_avg == 3 and a.plan_best and bp_ is not None and K > 1:                    # --plan_avg 3 : chaque PREMIER morceau est noté par la MOYENNE des notes de fin de ses suites (mêmes suites pour tous) — idée user
+                    nf_, nm_ = a.avg_f, a.avg_m; bs_ = torch.stack([bp_[i * rep:(i + 1) * rep].mean(0) for i in range(K)])
+                    f1_ = (mu_[0] + 0.06 * torch.randn(nf_, 2, device=dev)).clamp(-VMAX, VMAX); f1_[0] = bs_[0]; f1_[1] = mu_[0]; f1_[2] = 0
+                    su_ = (mu_[1:] + torch.maximum(sd_[1:], torch.full_like(sd_[1:], 0.04)) * torch.randn(nm_, K - 1, 2, device=dev)).clamp(-VMAX, VMAX); su_[0] = bs_[1:]
+                    sg_ = torch.cat([f1_[:, None, None].expand(-1, nm_, -1, -1), su_[None].expand(nf_, -1, -1, -1)], 2).reshape(nf_ * nm_, K, 2)
+                    cd_ = sg_.repeat_interleave(rep, 1)[:, :Hh]; cv_ = torch.cat([cost(cd_[i:i + a.pop]).float() for i in range(0, len(cd_), a.pop)]).view(nf_, nm_)
+                    fi_ = int(cv_.mean(1).argmin()); bp_ = cd_.view(nf_, nm_, Hh, 2)[fi_, int(cv_[fi_].argmin())].clone()
                 act = mu_[0].cpu().numpy()
                 if a.plan_best and bp_ is not None and a.plan_commit > 1:
-                    nc_ = min(a.plan_commit, len(bp_)); env._cq = [bp_[i].cpu().numpy() for i in range(1, nc_)]
+                    nc_ = min(rep if a.plan_avg == 3 else a.plan_commit, len(bp_)); env._cq = [bp_[i].cpu().numpy() for i in range(1, nc_)]
                     act = bp_[0].cpu().numpy(); env._keep = bp_[nc_ - 1:]
                 elif a.plan_best and bp_ is not None: act = bp_[0].cpu().numpy(); env._keep = bp_   # il joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs)
                 if rec is not None:                                      # ANIMATION : où le bébé IMAGINE que tout sera à la fin de son plan
