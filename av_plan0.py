@@ -602,7 +602,7 @@ def main():
     if a.objimag:                               # ---------- IMAGINATION PAR OBJET (module sur l'œil gelé)
         from av_objimag import ObjImag
         if a.objimag == "self": assert hasattr(m, "oi"), "--objimag self : bébé v2 (imagination par objet dans le bébé)"; om = m.oi.eval(); cko = dict(it=ck["state"]["it"])   # bébé v2 : elle fait partie du bébé
-        else: cko = torch.load(a.objimag, map_location=dev, weights_only=False); om = ObjImag(d, nP, T, gate=cko["cfg"].get("gate", 0), audio=cko["cfg"].get("audio", 0), senses=cko["cfg"].get("senses", 0)).to(dev); om.load_state_dict(cko["m"]); om.eval()
+        else: cko = torch.load(a.objimag, map_location=dev, weights_only=False); om = ObjImag(d, nP, T, **{k_: cko["cfg"].get(k_, 0) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev)   # toutes ses options de construction (9 déc. 2026 : flou, ancrage, main sentie étaient ignorés ici); om.load_state_dict(cko["m"]); om.eval()
         assert a.goal_img and a.read_level == "top", "--objimag : avec --goal_img (but en image) et l'étage du haut"
         print(f"IMAGINATION PAR OBJET : {a.objimag} (pas {cko['it']}) à la place de l'ancienne imagination pour le coût", flush=True)
     sens_rd = None
@@ -850,6 +850,7 @@ def main():
         if a.task in ("bouger", "direction"): return float(np.linalg.norm(p4[:2] - ref))
         return float(np.linalg.norm(p4[2:] - ref))
     def run(ep, policy, rec=None, stats=None, film=None):
+        torch.manual_seed(50_000 + ep)          # graine fixe par épisode (9 déc. 2026 : deux lancements identiques différaient de 10 points)
         env = Push0(ep, task=a.task, blocks=bool(a.blocks), damp=wk_.get("damp", 0.0), echo=wk_.get("echo", 0.0), shape_phys=bool(wk_.get("shape_phys", False)), L=EL + (max(a.plan_h, Kp_) if a.slide else 0), obj_scale=a.task_scale or wk_.get("obj_scale", 1.0)); rng = np.random.default_rng(30_000 + ep); d0 = env.dist()
         for _ in range(a.plan_c): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
         lax_now = lambda: float(np.linalg.norm(env.P - env.g)) < 0.06 and env.ang_err() < math.radians(20)   # PUSH-T ancienne règle (laxiste)
