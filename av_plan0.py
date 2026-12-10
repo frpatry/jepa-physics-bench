@@ -997,7 +997,7 @@ def main():
                     for ac in plan.cpu().numpy(): e2.step(ac, render=False); re.append(np.concatenate([e2.P, e2.Hp]))
                     re = np.array(re, np.float32)
                     if stats is not None:
-                        for hh in range(Hh):
+                        for hh in range(min(Hh, len(im))):
                             mv = float(np.linalg.norm(re[hh, :2] - env.P)) > 0.01
                             stats.append((hh + 1, np.linalg.norm(im[hh, :2] - re[hh, :2]), np.linalg.norm(im[hh, 2:] - re[hh, 2:]),
                                           np.linalg.norm(now[:2] - re[hh, :2]), np.linalg.norm(now[2:] - re[hh, 2:]), mv, cost.phase))
