@@ -982,9 +982,9 @@ def main():
                         for cc in cp_.cpu().numpy():
                             e2 = copy.deepcopy(env)
                             for ac in cc: e2.step(ac, render=False)
-                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(e2.dist())
+                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(-e2.coverage())   # repère = couverture réelle après le plan (signe : petit = bon)
                         mv_, dg_ = np.array(mv_), np.array(dg_); sl_ = mv_ >= 1.5
-                        if sl_.sum() >= 8:
+                        if sl_.sum() >= 8 and float(np.linalg.norm(env.P - env.g)) * H <= 6.0:   # T à 6 px du but au plus (au-delà son coût est presque plat)
                             sv_ = (a.real_wm, a.goal_hand); a.real_wm, a.goal_hand = 1, 2
                             try:
                                 tp_ = cost(cp_).float().cpu().numpy(); a.real_wm = 0; ip_ = cost(cp_).float().cpu().numpy(); a.goal_hand = 0; in_ = cost(cp_).float().cpu().numpy()
@@ -992,7 +992,7 @@ def main():
                             sr_ = lambda x_, y_: spearmanr(x_[sl_], y_[sl_]).correlation
                             PUSH_.append((sl_.sum(), sr_(tp_, dg_), sr_(ip_, tp_), sr_(ip_, dg_), sr_(in_, dg_), float((ip_[sl_] < ip_[0]).mean()), float((tp_[sl_] < tp_[0]).mean()), float((dg_[sl_] < dg_[0]).mean())))
                             pk_ = np.nanmean(np.array(PUSH_), 0)
-                            print(f"   PLANS QUI POUSSENT VRAIMENT le T (≥ 1.5 px ; cumul {len(PUSH_)} situations, {pk_[0]:.0f} plans chacune) — accord avec la distance réelle au but après le plan : coût VU dans le vrai monde {pk_[1]:+.2f} | coût IMAGINÉ {pk_[3]:+.2f} | imaginé, but sans main {pk_[4]:+.2f} || imaginé ↔ vu {pk_[2]:+.2f} || poussées jugées meilleures que rester : imaginé {pk_[5]:.0%}, vu {pk_[6]:.0%}, en vrai (distance) {pk_[7]:.0%}", flush=True)
+                            print(f"   PLANS QUI POUSSENT VRAIMENT le T (≥ 1.5 px ; cumul {len(PUSH_)} situations, {pk_[0]:.0f} plans chacune) — T à 6 px du but au plus — accord avec la COUVERTURE réelle après le plan : coût VU dans le vrai monde {pk_[1]:+.2f} | coût IMAGINÉ {pk_[3]:+.2f} | imaginé, but sans main {pk_[4]:+.2f} || imaginé ↔ vu {pk_[2]:+.2f} || poussées jugées meilleures que rester : imaginé {pk_[5]:.0%}, vu {pk_[6]:.0%}, en vrai (couverture) {pk_[7]:.0%}", flush=True)
                         print(f"   CLASSEMENT (cumul sur {len(RANK_)} situations) — accord avec le vrai monde / rang réel du plan qu'il préfère (0 % = le meilleur) / ce plan fait-il mieux que rester / son coût réel ÷ rester :")
                         for (nm_, *_), r_ in zip(RANKV, rk_): print(f"      {nm_:>46s} | accord {r_[0]:+.2f} | rang {r_[1]:4.0%} | mieux que rester {r_[2]:4.0%} | {r_[3]:.2f}", flush=True)
                     try:
