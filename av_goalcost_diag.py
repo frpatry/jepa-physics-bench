@@ -1,90 +1,81 @@
 """
-DIAG DU SCORE IMAGE-BUT (question user 2026-10-22 : « la couleur de l'objet devrait compter ? il a trouvé un détour ? »).
-GIF : le bébé pose SA MAIN dans la zone-but (et pousse parfois le T HORS de la zone) au lieu d'y amener le T.
-Ici, pas de planification : pour N situations Push-T, on fabrique des SCÈNES et on calcule le score que le planificateur
-leur donnerait (av_plan0 --goal_img : écart des latents de l'œil-cible à l'image-but SANS main, sur les cases qui doivent
-changer) — comme si l'imagination était PARFAITE (la scène est encodée telle quelle à t+1). Plus bas = « meilleur » pour lui.
-  1 départ            : la scène actuelle (T à sa place, main où elle est)
-  2 T parti, vide     : T poussé loin (hors des deux zones), main dans un coin libre
-  3 T parti, MAIN     : T poussé loin, sa MAIN au centre de la zone-but
-  4 T resté, MAIN     : T pas touché, sa MAIN au centre de la zone-but (ép. 2 des GIF)
-  5 T AU BUT          : le T exact à sa place voulue, main dans un coin libre (la vraie réussite)
-  6 T BLANC au but    : même chose mais le T est BLANC (comme la main) -> la couleur compte-t-elle ?
-  7 T autre couleur   : T au but, d'une autre couleur tirée au hasard
-  8 DISQUE au but     : un disque de la couleur du T, au centre du but -> la forme compte-t-elle ?
-  python av_goalcost_diag.py --ckpt /content/drive/MyDrive/jepa_runs/phase0_rD17n_0e_190k.pt
+SON COÛT AU BUT VOIT-IL LA POSITION, OU SEULEMENT L'ANGLE ? (10 déc. 2026 ; bébé et module GELÉS, rien n'est appris, aucune imagination)
+Lecture du user sur les GIF de Push-T : « il veut mettre le T dans la bonne DIRECTION, pas en place ET au bon angle » (angle seul confirmé dans 3 épisodes sur 6).
+Hypothèse : comparé au but dans ses latents, un T à plus d'une case du but ne « coûte » pas plus cher qu'un T encore plus loin (plateau), alors que l'angle se lit encore.
+Ici, dans des épisodes Push-T (mêmes mondes que le jeu), on fabrique de VRAIES images : le T posé à 0 / 1 / 2 / 4 / 8 / 12 px du but (direction au hasard) et tourné de
+0 / 15 / 30 / 60 / 90 / 180° par rapport au but ; son œil-cible les encode exactement comme l'image-but du planificateur (« le monde saute là et y reste », sans la main),
+et on lit SON coût, le même que le jeu : écart au carré avec les latents du but
+  « toutes les cases »    moyenne sur l'image ;
+  « cases à changer »     les cases où la scène de départ diffère du but (coût sans --thing_cost) ;
+  « choses (module) »     --thing_cost : pondéré par la « chose » que le module voit (dans le but ou dans la scène) — pour chaque module donné.
+Positions et angles du monde = instruments. Aussi : la « chose » vue par chaque module sur les cases du T et sur le fond (le coût --thing_cost en dépend).
+  python av_goalcost_diag.py --ckpt $D/bebe4_chg_0e_80k.pt --oi $D/oi80_chgfl_g0.pt,$D/oi80_rel_g0.pt
 """
-import argparse, copy, time
+import argparse, copy, math, time
 import numpy as np, torch, torch.nn.functional as F
-import av_phase0
-from av_phase0 import baby_from_cfg, to_tok0, layout, H
-from av_world0 import VIEW
-import av_plan0
+import av_phase0, av_plan0
+from av_phase0 import baby_from_cfg, to_tok0, VIEW, H
 from av_plan0 import Push0, VMAX
+from av_objimag import ObjImag
+
+DIST = (0, 1, 2, 4, 8, 12); ANG = (0, 15, 30, 60, 90, 180)
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=100); p.add_argument("--plan_c", type=int, default=3)
-    a = p.parse_args(); dev = "cuda" if torch.cuda.is_available() else "cpu"; t_ = time.time()
-    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]
-    T = int(cfg.get("T", 16)); av_phase0.T = T; av_plan0.T = T
-    P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; d = cfg["d"]; v = VIEW["0e"]
-    m = baby_from_cfg(cfg, dev); m.load_state_dict(ck["m"], strict=False); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval()
-    LN = lambda u: F.layer_norm(u.float(), (d,))
-    names = ["1 départ", "2 T parti, vide", "3 T parti, MAIN au but", "4 T resté, MAIN au but", "5 T AU BUT", "6 T BLANC au but", "7 T autre couleur au but", "8 DISQUE au but"]
-    C, CS = [], []; rng = np.random.default_rng(0)
+    p.add_argument("--ckpt", required=True); p.add_argument("--oi", type=str, default="", help="modules d'imagination (virgules) pour le coût --thing_cost")
+    p.add_argument("--n", type=int, default=200, help="épisodes Push-T"); p.add_argument("--hh", type=int, default=8, help="image lue : t + hh"); p.add_argument("--plan_c", type=int, default=3)
+    p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True)
+    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]; av_phase0.T = T; av_plan0.T = T
+    m = baby_from_cfg(cfg, dev); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); del m
+    P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; wk_ = cfg.get("wkw", {})
+    OM = {}
+    for f in [x for x in a.oi.split(",") if x]:
+        sd_ = torch.load(f, map_location=dev, weights_only=False); c_ = sd_["cfg"]
+        om = ObjImag(d, nP, T, **{k_: int(c_.get(k_, 0)) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev); om.load_state_dict(sd_["m"]); om.eval()
+        OM[f.split("/")[-1].replace(".pt", "")] = om
+    names = ["toutes les cases", "cases à changer"] + [f"choses ({k})" for k in OM]
+    log(f"SON COÛT AU BUT : position ou angle ? bébé pas {ck['state']['it']} | {a.n} épisodes Push-T | image lue t+{a.hh} | modules : {list(OM)}")
+    C = {k: [] for k in names}; C0 = {k: [] for k in names}; COV = []; TH = {k: [] for k in OM}; nd, na = len(DIST), len(ANG)
     for ep in range(a.n):
-        env = Push0(ep, task="pusht", shape_phys=True, L=T); r_ = np.random.default_rng(30_000 + ep)
-        for _ in range(a.plan_c): env.step(np.clip(r_.normal(0, 0.03, 2), -VMAX, VMAX))
-        t = env.t; b1 = env.batch(0); cur = env.X[t]
-        gf = env.frame(env.g, env.Hp, env.g_ang, hand=False)
-        gmask = torch.from_numpy(np.abs(gf - cur).max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)
-        if not bool(gmask.any()): continue
-        g = np.linspace(0.1, 0.9, 17); cand = np.stack(np.meshgrid(g, g), -1).reshape(-1, 2).astype(np.float32)
-        far = lambda pts, lo: cand[np.argmax(np.min([np.linalg.norm(cand - q, axis=1) for q in pts], 0) * (np.all((cand > lo) & (cand < 1 - lo), 1)))]
-        Pfar = far([env.P, env.g], env.rc + 0.02)                                  # loin de l'ancienne place et du but
-        Hfar = env.place(far([env.P, env.g, Pfar], 0.08))                          # main dans un coin libre (dans la portée du bras)
-        hands = []                                                                 # « ÇA, C'EST MOI » : les cases où est la main (dans la scène)
-        hcase = lambda wh, nh: torch.from_numpy(np.abs(wh - nh).max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.05).to(dev)
-        def scene(P, ang, Hp, col=None, kind=None):
-            e = copy.copy(env)
-            if col is not None: e.col = np.asarray(col, np.float32)
-            if kind is not None: e.kind = kind
-            wh = e.frame(P, Hp, ang, hand=True); hands.append(hcase(wh, e.frame(P, Hp, ang, hand=False))); return wh
-        hands.append(hcase(cur, env.frame(env.P, env.Hp, env.ang, hand=False))); h_now = hands[0]
-        sc = [cur, scene(Pfar, env.ang, Hfar), scene(Pfar, env.ang, env.g), scene(env.P, env.ang, env.g), scene(env.g, env.g_ang, Hfar),
-              scene(env.g, env.g_ang, Hfar, col=(1.0, 1.0, 1.0)), scene(env.g, env.g_ang, Hfar, col=np.clip(rng.uniform(0.15, 0.95, 3), 0, 1)),
-              scene(env.g, env.g_ang, Hfar, kind=0)]
-        seqs = []
-        for S in [gf] + sc:                                                        # le passé vrai ≤ t, puis la scène « pour toujours »
-            Xs = env.X[:T].copy(); Xs[t + 1:] = S; seqs.append(torch.from_numpy((Xs * 255).round().astype(np.uint8)))
-        bb = {k: x.expand(len(seqs), *x.shape[1:]).clone() for k, x in b1.items()}; bb["X"] = torch.stack(seqs)
+        env = Push0(ep, task="pusht", damp=wk_.get("damp", 0.0), echo=wk_.get("echo", 0.0), shape_phys=bool(wk_.get("shape_phys", False)), L=T, obj_scale=1.0); rng = np.random.default_rng(30_000 + ep)
+        for _ in range(a.plan_c): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
+        t = env.t; b1 = env.batch(0); r2 = np.random.default_rng(70_000 + ep); u = r2.normal(size=2); u /= np.linalg.norm(u) + 1e-9; sg = r2.choice([-1.0, 1.0])
+        poses = [(env.g, env.g_ang), (env.P, env.ang)]                                                # 0 = le but, 1 = la scène de départ (ne rien faire)
+        for dd in DIST:
+            Pq = env.g + dd / H * u
+            if np.any(Pq < env.rc) or np.any(Pq > 1 - env.rc): Pq = env.g - dd / H * u                 # rester dans l'image : l'autre sens
+            for aa in ANG: poses.append((Pq.astype(np.float32), env.g_ang + sg * math.radians(aa)))
+        fr = np.stack([env.frame(P, env.Hp, an, hand=False) for P, an in poses]); B = len(poses)        # (B, H, H, 3) sans la main, comme l'image-but du jeu
+        X = np.repeat(env.X[:T][None], B, 0).copy(); X[:, t + 1:] = fr[:, None]
+        bg = {k: x.expand(B, *x.shape[1:]).clone() for k, x in b1.items()}; bg["X"] = torch.from_numpy((X * 255).round().astype(np.uint8))
         with torch.no_grad():
-            tok, _ = to_tok0(bb, st, v, P_, dev); ix = torch.arange(nv, device=dev).expand(len(seqs), -1)
-            z = LN(tgt(tok[:, :nv], ix)).view(len(seqs), T, npf, d)[:, t + 1]       # latents à t+1
-        dz = ((z[1:] - z[:1]) ** 2).sum(-1)
-        C.append(dz[:, gmask].mean(-1).cpu().numpy())
-        CS.append(np.array([float(dz[i][gmask & ~h_now & ~hands[i]].mean()) if bool((gmask & ~h_now & ~hands[i]).any()) else np.nan
-                            for i in range(len(sc))]))    # sans les cases de SA MAIN (maintenant et dans la scène) : il les reconnaît par son bras
-    C = np.array(C); n = len(C); CS = np.array(CS)
-    print(f"{n} situations Push-T, bébé {ck['state']['it']} | score image-but (plus BAS = plus proche du but pour lui ; imagination supposée parfaite) | {time.time() - t_:.0f}s")
-    print(f"   {'scène':>26s} | {'score moyen':>11s} | {'relatif au départ':>17s} | {'meilleur que le départ':>22s}")
-    for i, nm in enumerate(names):
-        print(f"   {nm:>26s} | {C[:, i].mean():11.1f} | {np.mean(C[:, i] / C[:, 0]):17.2f} | {np.mean(C[:, i] < C[:, 0]):22.0%}")
-    vs = lambda i, j: f"{np.mean(C[:, i] < C[:, j]):.0%}"
-    print(f"   DUELS (part des situations où la 1re scène a un MEILLEUR score que la 2e) :")
-    print(f"      main au but (T parti) vs zone vide (T parti) : {vs(2, 1)}   <- le raccourci paie-t-il ?")
-    print(f"      main au but (T parti) vs T AU BUT             : {vs(2, 4)}   <- le raccourci bat-il la vraie réussite ?")
-    print(f"      T parti + zone vide vs départ                 : {vs(1, 0)}   <- vider l'ancienne place paie-t-il ?")
-    print(f"      T BLANC au but vs T de sa couleur au but      : {vs(5, 4)}   (écart moyen {np.mean(C[:, 5] - C[:, 4]):+.1f}) <- la couleur compte-t-elle ?")
-    print(f"      DISQUE au but vs T au but                     : {vs(7, 4)}   (écart moyen {np.mean(C[:, 7] - C[:, 4]):+.1f}) <- la forme compte-t-elle ?")
-    print(f"      T BLANC au but vs main au but (T parti)       : {vs(5, 2)}")
-    print(f"   « ÇA, C'EST MOI » — même score SANS les cases de sa main (maintenant + dans la scène) :")
-    for i, nm in enumerate(names):
-        print(f"   {nm:>26s} | {np.nanmean(CS[:, i]):11.1f} | {np.nanmean(CS[:, i] / CS[:, 0]):17.2f} | {np.nanmean(CS[:, i] < CS[:, 0]):22.0%}")
-    vs2 = lambda i, j: f"{np.nanmean(CS[:, i] < CS[:, j]):.0%}"
-    print(f"      main au but (T parti) vs T AU BUT : {vs2(2, 4)} | T AU BUT vs départ : {vs2(4, 0)} | T BLANC vs T coloré : {vs2(5, 4)} | DISQUE vs T : {vs2(7, 4)}")
+            tok, _ = to_tok0(bg, st, v, P_, dev); z = F.layer_norm(tgt(tok[:, :nv], torch.arange(nv, device=dev)[None].expand(B, -1)).float(), (d,)).view(B, T, npf, d)[:, t + a.hh]
+            e = ((z - z[:1]) ** 2).sum(-1)                                                            # (B, npf) écart au but, par case
+            cell = lambda im: torch.from_numpy(im.max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)
+            gm = torch.from_numpy(np.abs(fr[0] - env.XN[t]).max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)   # où la scène de départ diffère du but
+            cs = {"toutes les cases": e.mean(-1), "cases à changer": e[:, gm].mean(-1) if gm.any() else e.mean(-1)}
+            pr_ = tok[:, nv + 2 * T + t, :4].float()
+            for k, om in OM.items():
+                o = om.things(z, pr_); w = torch.maximum(o[:1].expand(B, -1), o); cs[f"choses ({k})"] = (w * e).sum(-1) / w.sum(-1).clamp_min(1e-3)
+                tc = torch.stack([cell(f_) for f_ in fr]); TH[k].append((float(o[tc].mean()), float(o[~tc].mean()), float(o.sum(-1).mean())))
+        for k in names: C[k].append(cs[k][2:].view(nd, na).cpu().numpy()); C0[k].append(float(cs[k][1]))
+        COV.append(np.array([env.coverage(P, an) for P, an in poses[2:]]).reshape(nd, na))
+    hdr = "distance au but \\ angle | " + " | ".join(f"{x:>4d}°" for x in ANG)
+    cov = np.mean(COV, 0); log(f"\n=== REPÈRE : couverture du T-but (la vraie mesure du jeu, %) | {time.time() - t_:.0f}s\n   {hdr}")
+    for i, dd in enumerate(DIST): log(f"   {dd:>19d} px | " + " | ".join(f"{100 * x:4.0f} " for x in cov[i]))
+    for k in names:
+        M = np.mean(C[k], 0); ref = M[-1, -1]; c0 = float(np.mean(C0[k]))
+        log(f"\n=== COÛT « {k} » (moyenne, rapporté au pire coin 12 px / 180° = 1.00 ; plus petit = plus près du but selon lui) — scène de départ (ne rien faire) : {c0 / ref:.2f}\n   {hdr}")
+        for i, dd in enumerate(DIST): log(f"   {dd:>19d} px | " + " | ".join(f"{x / ref:5.2f}" for x in M[i]))
+        A_ = np.array(C[k]); i8, i4, i90, i30 = DIST.index(8), DIST.index(4), ANG.index(90), ANG.index(30)
+        log(f"   ce qu'il préfère (part des épisodes) : bon angle à 8 px du but PLUTÔT QUE en place tourné de 90° : {np.mean(A_[:, i8, 0] < A_[:, 0, i90]):.0%} | bon angle à 4 px plutôt qu'en place tourné de 30° : {np.mean(A_[:, i4, 0] < A_[:, 0, i30]):.0%}")
+        log(f"   pente de la POSITION (au bon angle) : 1 px {M[1, 0] / ref:.2f} · 2 px {M[2, 0] / ref:.2f} · 4 px {M[3, 0] / ref:.2f} · 8 px {M[4, 0] / ref:.2f} · 12 px {M[5, 0] / ref:.2f} || pente de l'ANGLE (en place) : 15° {M[0, 1] / ref:.2f} · 30° {M[0, 2] / ref:.2f} · 60° {M[0, 3] / ref:.2f} · 90° {M[0, 4] / ref:.2f} · 180° {M[0, 5] / ref:.2f}")
+        log(f"   à 8 px du but, l'angle compte-t-il encore ? 0° {M[4, 0] / ref:.2f} · 30° {M[4, 2] / ref:.2f} · 90° {M[4, 4] / ref:.2f} · 180° {M[4, 5] / ref:.2f} || à 12 px : 0° {M[5, 0] / ref:.2f} · 90° {M[5, 4] / ref:.2f} · 180° {M[5, 5] / ref:.2f}")
+    for k in OM:
+        x = np.mean(TH[k], 0); log(f"\n« CHOSE » vue par {k} : sur les cases du T {x[0]:.4f} | sur le fond {x[1]:.4f} | somme sur l'image {x[2]:.4f} (le coût --thing_cost divise par cette somme, bornée à 0.001)")
+    log(f"total {time.time() - t_:.0f}s")
 
 
 if __name__ == "__main__":
