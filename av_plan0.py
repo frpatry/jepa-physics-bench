@@ -727,6 +727,15 @@ def main():
             return out
         cxy = (torch.stack(torch.meshgrid(torch.arange(nP), torch.arange(nP), indexing="ij"), -1).reshape(npf, 2).flip(-1).float().to(dev) + 0.5) / nP   # centres des cases (x, y)
         def gcost(zi, hh, cand=None):           # zi (K, npf, dR) imaginé à t+hh -> écart au but, sur les cases qui doivent changer
+            if a.goal_hand == 2 and cand is not None:   # BUT AVEC MA MAIN LÀ OÙ ELLE SERA (10 déc. 2026) : image-but redessinée par plan, la main (sentie par le bras + gestes du plan) suit le trajet du plan -> la main s'annule, reste le T
+                K_ = len(zi); cu_ = np.cumsum(cand.cpu().numpy(), 1); h0_ = env.PROP[env.t, :2]; Xg_ = np.repeat(EX[s0:s0 + T][None], K_, 0).copy()
+                for k_ in range(K_):
+                    for j_ in range(1, T - t): Xg_[k_, t + j_] = env.frame(env.g, np.clip(h0_ + cu_[k_, min(j_, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.g_ang)
+                bg_ = {k_: x_.expand(K_, *x_.shape[1:]).clone() for k_, x_ in b1.items()}; bg_["X"] = torch.from_numpy((Xg_ * 255).round().astype(np.uint8))
+                vr_ = torch.from_numpy(np.where((fr <= t + hh) & (md == 0))[0]).to(dev)[None].expand(K_, -1)
+                with torch.no_grad():
+                    tg_, _ = to_tok0(bg_, st, v, P_, dev); zgk_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)[:, -npf:]
+                return ((zi.float() - zgk_.float()) ** 2).sum(-1)[:, gmask].mean(-1)
             if judge is not None: return judge(zi, zg_all[t + hh][None].expand(len(zi), -1, -1))   # JUGE APPRIS : gestes qui séparent la scène imaginée du but
             e_ = ((zi.float() - zg_all[t + hh][None]) ** 2).sum(-1)
             if a.thing_cost and om is not None and cand is not None:      # --thing_cost : comparer là où il y a une CHOSE (imaginée ou voulue), pas tout le décor
@@ -930,6 +939,7 @@ def main():
                             for ac in pl: e2.step(ac, render=False)
                             out.append((e2.coverage(), e2.dist(), float(np.linalg.norm(e2.P - env.P)) * H, float(np.linalg.norm(e2.P - e2.g)) * H))
                             for j in range(more):
+                                if e2.t >= e2.L - 1: break
                                 e2.step(oracle(e2), render=False)
                                 if (j + 1) % Hh == 0: out.append((e2.coverage(), e2.dist(), float(np.linalg.norm(e2.P - env.P)) * H, float(np.linalg.norm(e2.P - e2.g)) * H))
                             return out
