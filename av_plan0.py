@@ -936,15 +936,15 @@ def main():
                         e2 = copy.deepcopy(env); orc = []
                         for _ in range(Hh): ac = oracle(e2); orc.append(ac); e2.step(ac, render=False)
                         ch_ = mu_.repeat_interleave(rep, 0)[:Hh].cpu().numpy(); u_ = (env.g - env.P) / (np.linalg.norm(env.g - env.P) + 1e-6); hd_ = (env.P - env.Hp) / (np.linalg.norm(env.P - env.Hp) + 1e-6)
-                        PL = {"rester": np.zeros((Hh, 2), np.float32), "son plan choisi": ch_, "oracle (contourner, pousser)": np.array(orc, np.float32),
+                        APL_ = {"rester": np.zeros((Hh, 2), np.float32), "son plan choisi": ch_, "oracle (contourner, pousser)": np.array(orc, np.float32),
                               "main droit sur le T": np.tile(hd_ * 0.03, (Hh, 1)).astype(np.float32), "main qui s'éloigne du T": np.tile(-hd_ * 0.03, (Hh, 1)).astype(np.float32),
                               "main vers le but": np.tile(np.clip((env.g - env.Hp) / Hh, -VMAX, VMAX), (Hh, 1)).astype(np.float32)}
                     finally: env.X, env.XN = Xk
-                    cs_ = cost(torch.from_numpy(np.stack(list(PL.values()))).float().to(dev)).float().cpu().numpy(); c1_ = c_.float().cpu().numpy()
+                    cs_ = cost(torch.from_numpy(np.stack(list(APL_.values()))).float().to(dev)).float().cpu().numpy(); c1_ = c_.float().cpu().numpy()
                     print(f"   AUTOPSIE geste {env.t - a.plan_c} | couverture {env.coverage():.0%}, T à {np.linalg.norm(env.P - env.g) * H:.1f} px du but, bord de main à {(np.linalg.norm(env.P - env.Hp) - env.rc - env.Rh) * H:.1f} px du T, main à {np.linalg.norm(env.Hp - env.g) * H:.1f} px du centre du but, côté {'but' if (env.Hp - env.P) @ u_ > 0 else 'opposé au but'} | ses {len(c1_)} derniers plans essayés : coût min {c1_.min():.4f} médiane {np.median(c1_):.4f}", flush=True)
                     Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
                     try:
-                        for (k_, pl), cc in zip(PL.items(), cs_):
+                        for (k_, pl), cc in zip(APL_.items(), cs_):
                             r_ = play_(pl, 2 * Hh if k_.startswith("oracle") else 0)
                             print(f"      {k_:>30s} | SON coût {cc:.4f} ({cc / cs_[0]:5.2f} × rester) | pour de vrai après {Hh} gestes : couverture {r_[0][0]:.0%}, T déplacé de {r_[0][2]:.1f} px, à {r_[0][3]:.1f} px du but" + ("".join(f" ; après {(i + 1) * Hh} gestes : {x[0]:.0%}, à {x[3]:.1f} px" for i, x in enumerate(r_) if i > 0)), flush=True)
                     finally: env.X, env.XN = Xk
