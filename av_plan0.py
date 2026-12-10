@@ -230,6 +230,8 @@ def main():
     p.add_argument("--ckpt", required=True); p.add_argument("--episodes", type=int, default=60); p.add_argument("--diag", type=int, default=30)
     p.add_argument("--gh_mode", type=int, default=2, help="--goal_hand 2 : 0 = cases à changer, dernière image du plan ; 1 = toutes les cases, dernière image ; 2 = toutes les cases, à CHAQUE pas du plan")
     p.add_argument("--plan_commit", type=int, default=1, help="avec --plan_best 1 : nombre de gestes du plan choisi joués avant de replanifier (1 = replanifie à chaque geste)")
+    p.add_argument("--gh_alpha", type=float, default=1.0, help="--goal_hand 2 : part du trajet commandé que fait la main dans l'image-but"); p.add_argument("--gh_arm", type=int, default=0, help="--goal_hand 2 : 1 = main du but là où son bras imaginé la sent")
+    p.add_argument("--rank_diag", type=int, default=0, help="avec --autopsy (sans --real_wm) : à chaque relevé, 128 plans au hasard notés par son coût IMAGINÉ selon plusieurs façons de traiter la main, comparés au coût vu dans le vrai monde")
     p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
@@ -734,6 +736,11 @@ def main():
             if a.goal_hand == 2 and cand is not None:   # BUT AVEC MA MAIN LÀ OÙ ELLE SERA (10 déc. 2026) : image-but redessinée par plan, la main (sentie par le bras + gestes du plan) suit le trajet du plan -> la main s'annule, reste le T
                 K_ = len(zi); cu_ = np.cumsum(cand.cpu().numpy(), 1); h0_ = env.PROP[env.t, :2]; Xg_ = np.repeat(EX[s0:s0 + T][None], K_, 0).copy()
                 ov_ = max(0, t + cu_.shape[1] - (T - 1))                       # plan plus long que la fenêtre : la fenêtre du but glisse pareil
+                n_ = cu_.shape[1]; cu_ = a.gh_alpha * cu_                        # --gh_alpha : la main du but ne fait qu'une PART du trajet commandé (si son imagination la transporte moins loin)
+                if a.gh_arm and rb is not None:                                 # --gh_arm : la main du but là où SON BRAS IMAGINÉ la sent à la fin du plan (trajet droit jusque-là)
+                    cm_ = cmd0.expand(K_, -1, -1).clone(); cm_[:, t + 1:] = 0; cm_[:, t + 1:t + 1 + Hh] = cand[:, :Hh] / 0.05
+                    with torch.no_grad(): ae_ = arm_hand(K_, cm_, False)[:, 0].float().cpu().numpy()
+                    cu_ = (ae_ - h0_)[:, None] * (np.arange(1, n_ + 1)[None, :, None] / n_)
                 for k_ in range(K_):
                     for i_ in range(T):
                         q_ = i_ + ov_
@@ -860,6 +867,8 @@ def main():
             zn, zg, za = goal_encode(m.enc, tok, tkg, tp, Kp_, nv, npf, T, fr)
             pr = m.goal(zn, zg, za, Kp_)[0, :Kp_].float() * 0.05      # commandes normalisées -> gestes bruts (cmd = geste / 0.05)
         return pr.clamp(-VMAX, VMAX)
+    RANK_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
+                         ("main du but immobile", 2, 0.0, 0), ("main du but là où son bras imaginé la sent", 2, 1.0, 1), ("but sans main, cases à changer", 0, 1.0, 0))
     def real_cost(env, cand):
         out = []
         for cc in cand.cpu().numpy():
@@ -955,6 +964,19 @@ def main():
                     el = seg[c_.argsort()[:max(4, a.pop // 8)]]; mu_, sd_ = el.mean(0), el.std(0) + 0.01
                 if a.autopsy and (env.t - a.plan_c) % a.autopsy == 0:    # AUTOPSIE (10 déc. 2026) : SON coût pour des plans connus, et leur effet réel (l'oracle = instrument, il ne joue pas)
                     Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
+                    if a.rank_diag:                                             # CLASSEMENT (10 déc. 2026) : sur 128 plans au hasard, SON coût imaginé (plusieurs façons de traiter la main) classe-t-il comme le coût VU dans le vrai monde ?
+                        from scipy.stats import spearmanr
+                        cr0_ = torch.cat([torch.zeros(1, K, 2, device=dev), (0.06 * torch.randn(127, K, 2, device=dev)).clamp(-VMAX, VMAX)]).repeat_interleave(rep, 1)[:, :Hh]
+                        sv_ = (a.real_wm, a.goal_hand, a.gh_alpha, a.gh_arm); a.real_wm, a.goal_hand, a.gh_alpha, a.gh_arm = 1, 2, 1.0, 0
+                        try:
+                            tr_ = cost(cr0_).float().cpu().numpy(); a.real_wm = 0; row_ = []
+                            for nm_, gh_, al_, ar_ in RANKV:
+                                a.goal_hand, a.gh_alpha, a.gh_arm = gh_, al_, ar_; ci_ = cost(cr0_).float().cpu().numpy(); k_ = int(ci_.argmin())
+                                row_.append((spearmanr(ci_, tr_).correlation, float((tr_ < tr_[k_]).mean()), float(tr_[k_] < tr_[0]), float(tr_[k_] / tr_[0])))
+                        finally: a.real_wm, a.goal_hand, a.gh_alpha, a.gh_arm = sv_
+                        RANK_.append(row_); rk_ = np.nanmean(np.array(RANK_), 0)
+                        print(f"   CLASSEMENT (cumul sur {len(RANK_)} situations) — accord avec le vrai monde / rang réel du plan qu'il préfère (0 % = le meilleur) / ce plan fait-il mieux que rester / son coût réel ÷ rester :")
+                        for (nm_, *_), r_ in zip(RANKV, rk_): print(f"      {nm_:>46s} | accord {r_[0]:+.2f} | rang {r_[1]:4.0%} | mieux que rester {r_[2]:4.0%} | {r_[3]:.2f}", flush=True)
                     try:
                         def play_(pl, more=0):
                             e2 = copy.deepcopy(env); out = []
