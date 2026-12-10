@@ -229,6 +229,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--episodes", type=int, default=60); p.add_argument("--diag", type=int, default=30)
     p.add_argument("--gh_mode", type=int, default=2, help="--goal_hand 2 : 0 = cases à changer, dernière image du plan ; 1 = toutes les cases, dernière image ; 2 = toutes les cases, à CHAQUE pas du plan")
+    p.add_argument("--plan_commit", type=int, default=1, help="avec --plan_best 1 : nombre de gestes du plan choisi joués avant de replanifier (1 = replanifie à chaque geste)")
     p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
@@ -899,6 +900,7 @@ def main():
             if policy == "hasard": act = rng.uniform(-VMAX, VMAX, 2)
             elif policy == "oracle": act = oracle_real(env) if a.task == "pusht" else oracle(env)
             elif a.propose == 2: act = propose(env)[0].cpu().numpy()        # INTUITION seule : le 1er geste proposé, sans imaginer
+            elif a.plan_commit > 1 and getattr(env, "_cq", None): act = env._cq.pop(0)   # --plan_commit : il va au bout de ce qu'il a décidé (suite du plan choisi, sans rechercher)
             else:
                 cost = imag_cost(env, Hh); K = a.plan_seg if a.plan_seg > 0 else Hh; rep = -(-Hh // K)
                 mu_, sd_ = torch.zeros(K, 2, device=dev), torch.full((K, 2), 0.06, device=dev)
@@ -972,7 +974,10 @@ def main():
                             print(f"      {k_:>30s} | SON coût {cc:.4f} ({cc / cs_[0]:5.2f} × rester) | pour de vrai après {Hh} gestes : couverture {r_[0][0]:.0%}, T déplacé de {r_[0][2]:.1f} px, à {r_[0][3]:.1f} px du but" + ("".join(f" ; après {(i + 1) * Hh} gestes : {x[0]:.0%}, à {x[3]:.1f} px" for i, x in enumerate(r_) if i > 0)), flush=True)
                     finally: env.X, env.XN = Xk
                 act = mu_[0].cpu().numpy()
-                if a.plan_best and bp_ is not None: act = bp_[0].cpu().numpy(); env._keep = bp_   # il joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs)
+                if a.plan_best and bp_ is not None and a.plan_commit > 1:
+                    nc_ = min(a.plan_commit, len(bp_)); env._cq = [bp_[i].cpu().numpy() for i in range(1, nc_)]
+                    act = bp_[0].cpu().numpy(); env._keep = bp_[nc_ - 1:]
+                elif a.plan_best and bp_ is not None: act = bp_[0].cpu().numpy(); env._keep = bp_   # il joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs)
                 if rec is not None:                                      # ANIMATION : où le bébé IMAGINE que tout sera à la fin de son plan
                     plan = mu_.repeat_interleave(rep, 0)[:Hh]; gh = cost(plan[None], raw=True)[0].cpu().numpy()
                     imt = cost.traj(plan).cpu().numpy(); e3 = copy.deepcopy(env); ret = []           # le plan : IMAGINÉ pas à pas vs EXÉCUTÉ (copie du monde)
