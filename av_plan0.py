@@ -731,8 +731,13 @@ def main():
             if a.thing_cost and om is not None and cand is not None:      # --thing_cost : comparer là où il y a une CHOSE (imaginée ou voulue), pas tout le décor
                 pr_ = tok[:, nv + 2 * T + t, :4]; zg_ = zg_all[t + hh][None].float(); zn_ = zt.float() - om.clock[t] + om.clock[t + hh]      # scène actuelle remise à la date de t+hh
                 o_g, o_n, o_i = om.things(zg_, pr_), om.things(zn_, pr_), om.things(zi.float(), pr_.expand(len(zi), -1)); e0 = ((zn_ - zg_) ** 2).sum(-1)
-                hp = (torch.from_numpy(env.Hp).to(dev)[None] + cand[:, :hh].sum(1)).clamp(env.Rh, 1 - env.Rh)
+                h0_ = torch.from_numpy(env.PROP[env.t, :2].copy() if a.thing_cost == 2 else env.Hp).float().to(dev)[None]   # (2 : main SENTIE par le bras, pas la position du monde)
+                hp = (h0_ + cand[:, :hh].sum(1)).clamp(env.Rh, 1 - env.Rh)
                 hid = (cxy[None] - hp[:, None]).abs().amax(-1) < 0.5 / nP + 0.85 * env.Rh                               # cases où sera sa main : monde supposé inchangé
+                if a.thing_cost == 2:               # 2 : SA MAIN NE PÈSE JAMAIS (10 déc. 2026 : le module voit sa main 7× plus « chose » que le T -> poser la main côté but valait une poussée)
+                    now_ = (cxy[None] - h0_[:, None]).abs().amax(-1) < 0.5 / nP + 0.85 * env.Rh
+                    w_ = torch.maximum(o_g.expand(len(zi), -1), torch.where(hid | now_, torch.zeros_like(o_i), o_i)); ee = torch.where(hid, e0.expand(len(zi), -1), e_)
+                    return (w_ * ee).sum(-1) / w_.sum(-1).clamp_min(1e-6)
                 w_ = torch.where(hid, torch.maximum(o_g, o_n).expand(len(zi), -1), torch.maximum(o_g.expand(len(zi), -1), o_i)); ee = torch.where(hid, e0.expand(len(zi), -1), e_)
                 return (w_ * ee).sum(-1) / w_.sum(-1).clamp_min(1e-3)
             if a.mask_hand and cand is not None:  # --mask_hand : les cases où sera SA MAIN (bras : main sentie + gestes du plan) ne comptent pas
