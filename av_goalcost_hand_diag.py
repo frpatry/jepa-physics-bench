@@ -32,7 +32,7 @@ def main():
     sd_ = torch.load(a.oi, map_location=dev, weights_only=False); c_ = sd_["cfg"]
     om = ObjImag(d, nP, T, **{k_: int(c_.get(k_, 0)) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev); om.load_state_dict(sd_["m"]); om.eval()
     cxy = (torch.stack(torch.meshgrid(torch.arange(nP), torch.arange(nP), indexing="ij"), -1).reshape(npf, 2).flip(-1).float().to(dev) + 0.5) / nP
-    LN = lambda u_: F.layer_norm(u_.float(), (d,)); NAMES = ("--thing_cost (le jeu)", "cases à changer", "toutes les cases")
+    LN = lambda u_: F.layer_norm(u_.float(), (d,)); NAMES = ("le jeu (--thing_cost)", "jeu + marge 1 case", "main sans poids", "sans poids + marge", "égal + main neutre + marge", "cases à changer (brut)"); OO = []
     log(f"AVEC SA MAIN DANS L'IMAGE : bébé pas {ck['state']['it']} | module {a.oi.split('/')[-1]} | {a.n} épisodes Push-T | scène actuelle à l'image {t}, futur lu à l'image {t + Hh}")
     R = {}
     for ep in range(a.n):
@@ -61,17 +61,27 @@ def main():
                 e_ = ((zi - zg) ** 2).sum(-1); pr_ = tok[:1, nv + 2 * T + t, :4].float(); zn_ = zt - om.clock[t] + om.clock[t + Hh]
                 o_g, o_n, o_i = om.things(zg, pr_), om.things(zn_, pr_), om.things(zi, pr_.expand(B, -1)); e0 = ((zn_ - zg) ** 2).sum(-1)
                 hp = torch.from_numpy(np.stack([x[2] for x in fut]).astype(np.float32)).to(dev).clamp(env.Rh, 1 - env.Rh)
-                hid = (cxy[None] - hp[:, None]).abs().amax(-1) < 0.5 / nP + 0.85 * env.Rh
-                w_ = torch.where(hid, torch.maximum(o_g, o_n).expand(B, -1), torch.maximum(o_g.expand(B, -1), o_i)); ee = torch.where(hid, e0.expand(B, -1), e_)
-                gm = torch.from_numpy(np.abs(X[0, -1] - env.XN[t]).max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)
-                cs = ((w_ * ee).sum(-1) / w_.sum(-1).clamp_min(1e-3), e_[:, gm].mean(-1), e_.mean(-1))
+                box = lambda hp_, mg: (cxy[None] - hp_[:, None]).abs().amax(-1) < 0.5 / nP + 0.85 * env.Rh + mg / nP
+                h0 = torch.from_numpy(H0).to(dev)[None]; gm = torch.from_numpy(np.abs(X[0, -1] - env.XN[t]).max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)
+                def tc(mg, wmode):                                             # coût « choses » ; mg = marge (cases) autour de la main sentie ; wmode 0 = le jeu, 1 = la main ne pèse jamais (poids du but et du T seulement), 2 = poids égaux sur les cases à changer
+                    hid = box(hp, mg); now = box(h0, mg).expand(B, -1); ee = torch.where(hid, e0.expand(B, -1), e_)
+                    if wmode == 0: w_ = torch.where(hid, torch.maximum(o_g, o_n).expand(B, -1), torch.maximum(o_g.expand(B, -1), o_i))
+                    elif wmode == 1: w_ = torch.maximum(o_g.expand(B, -1), torch.where(hid | now, torch.zeros_like(o_i), torch.where(hid, o_n.expand(B, -1), o_i)))
+                    else: w_ = gm[None].expand(B, -1).float()
+                    if wmode == 3: w_ = torch.where(hid | now, torch.zeros_like(w_), w_)   # (non utilisé)
+                    return (w_ * ee).sum(-1) / w_.sum(-1).clamp_min(1e-3)
+                cs = (tc(0, 0), tc(1, 0), tc(0, 1), tc(1, 1), tc(1, 2), e_[:, gm].mean(-1))
+                hc = box(h0, 0)[0]; tcell = torch.from_numpy(env.XN[t].max(-1).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.15).to(dev)
+                OO.append((float(o_n[0][hc].mean()), float(o_n[0][tcell & ~hc].mean()) if (tcell & ~hc).any() else float("nan"), float(o_n[0][~tcell & ~hc].mean())))
             R.setdefault((dd, aa), []).append(torch.stack(cs).cpu().numpy())                                                                 # (3, B)
     for (dd, aa), r in R.items():
         r = np.array(r); log(f"\n=== T à {dd} px du but, {'bon angle' if aa == 0 else f'tourné de {aa}°'}, main juste derrière (n={len(r)}) — coût du futur / coût de « rien » (moyenne) [part des situations où ce futur est PRÉFÉRÉ à « rien »] | {time.time() - t_:.0f}s")
-        log("   " + " " * 24 + " | " + " | ".join(f"{x:>16s}" for x in FUT[1:]))
+        log("   " + " " * 27 + " | " + " | ".join(f"{x:>16s}" for x in FUT[1:]))
         for i, nm in enumerate(NAMES):
-            c = r[:, i]; log(f"   {nm:>24s} | " + " | ".join("—".center(16) if (k == 3 and aa == 0) else f"{np.mean(c[:, k]) / np.mean(c[:, 0]):5.2f} [{np.mean(c[:, k] < c[:, 0]):4.0%}]   " for k in range(1, len(FUT))))
-        c = r[:, 0]; log(f"   son meilleur futur (--thing_cost) : " + " · ".join(f"{FUT[k]} {np.mean(c.argmin(1) == k):.0%}" for k in range(len(FUT))) + f" || « vers le but » préféré à « main sur le but » : {np.mean(c[:, 1] < c[:, 7]):.0%}, à « main loin » : {np.mean(c[:, 1] < c[:, 6]):.0%}")
+            c = r[:, i]; log(f"   {nm:>27s} | " + " | ".join("—".center(16) if (k == 3 and aa == 0) else f"{np.mean(c[:, k]) / np.mean(c[:, 0]):5.2f} [{np.mean(c[:, k] < c[:, 0]):4.0%}]   " for k in range(1, len(FUT))))
+        for i in (0, 3, 4): c = r[:, i]; log(f"   meilleur futur selon « {NAMES[i]} » : " + " · ".join(f"{FUT[k]} {np.mean(c.argmin(1) == k):.0%}" for k in range(len(FUT))))
+        c = r[:, 0]; log(f"   (le jeu) : " + " · ".join(f"{FUT[k]} {np.mean(c.argmin(1) == k):.0%}" for k in range(len(FUT))) + f" || « vers le but » préféré à « main sur le but » : {np.mean(c[:, 1] < c[:, 7]):.0%}, à « main loin » : {np.mean(c[:, 1] < c[:, 6]):.0%}")
+    x = np.nanmean(np.array(OO), 0); log(f"\n« CHOSE » vue par le module dans la scène actuelle : cases de sa main {x[0]:.4f} | cases du T {x[1]:.4f} | fond {x[2]:.4f}")
     log(f"total {time.time() - t_:.0f}s")
 
 
