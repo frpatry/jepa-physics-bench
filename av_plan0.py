@@ -867,7 +867,7 @@ def main():
             zn, zg, za = goal_encode(m.enc, tok, tkg, tp, Kp_, nv, npf, T, fr)
             pr = m.goal(zn, zg, za, Kp_)[0, :Kp_].float() * 0.05      # commandes normalisées -> gestes bruts (cmd = geste / 0.05)
         return pr.clamp(-VMAX, VMAX)
-    RANK_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
+    PUSH_ = []; RANK_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
                          ("main du but immobile", 2, 0.0, 0), ("main du but là où son bras imaginé la sent", 2, 1.0, 1), ("but sans main, cases à changer", 0, 1.0, 0))
     def real_cost(env, cand):
         out = []
@@ -975,6 +975,24 @@ def main():
                                 row_.append((spearmanr(ci_, tr_).correlation, float((tr_ < tr_[k_]).mean()), float(tr_[k_] < tr_[0]), float(tr_[k_] / tr_[0])))
                         finally: a.real_wm, a.goal_hand, a.gh_alpha, a.gh_arm = sv_
                         RANK_.append(row_); rk_ = np.nanmean(np.array(RANK_), 0)
+                        hv_ = env.P - env.Hp; dn_ = float(np.linalg.norm(hv_)) + 1e-9; rg_ = np.random.default_rng(1000 * ep + env.t)   # PLANS QUI POUSSENT : la main traverse l'endroit du T (angle et vitesse variés)
+                        an_ = rg_.normal(0, 0.5, 127); sp_ = np.minimum(VMAX, (dn_ + rg_.uniform(0, 8.0 / H, 127)) / Hh); ca_, sa_ = np.cos(an_), np.sin(an_)
+                        dr_ = np.stack([ca_ * hv_[0] - sa_ * hv_[1], sa_ * hv_[0] + ca_ * hv_[1]], 1) / dn_ * sp_[:, None]
+                        cp_ = torch.cat([torch.zeros(1, Hh, 2, device=dev), torch.from_numpy(dr_).float().to(dev)[:, None].expand(-1, Hh, -1)]); mv_, dg_ = [], []
+                        for cc in cp_.cpu().numpy():
+                            e2 = copy.deepcopy(env)
+                            for ac in cc: e2.step(ac, render=False)
+                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(e2.dist())
+                        mv_, dg_ = np.array(mv_), np.array(dg_); sl_ = mv_ >= 1.5
+                        if sl_.sum() >= 8:
+                            sv_ = (a.real_wm, a.goal_hand); a.real_wm, a.goal_hand = 1, 2
+                            try:
+                                tp_ = cost(cp_).float().cpu().numpy(); a.real_wm = 0; ip_ = cost(cp_).float().cpu().numpy(); a.goal_hand = 0; in_ = cost(cp_).float().cpu().numpy()
+                            finally: a.real_wm, a.goal_hand = sv_
+                            sr_ = lambda x_, y_: spearmanr(x_[sl_], y_[sl_]).correlation
+                            PUSH_.append((sl_.sum(), sr_(tp_, dg_), sr_(ip_, tp_), sr_(ip_, dg_), sr_(in_, dg_), float((ip_[sl_] < ip_[0]).mean()), float((tp_[sl_] < tp_[0]).mean()), float((dg_[sl_] < dg_[0]).mean())))
+                            pk_ = np.nanmean(np.array(PUSH_), 0)
+                            print(f"   PLANS QUI POUSSENT VRAIMENT le T (≥ 1.5 px ; cumul {len(PUSH_)} situations, {pk_[0]:.0f} plans chacune) — accord avec la distance réelle au but après le plan : coût VU dans le vrai monde {pk_[1]:+.2f} | coût IMAGINÉ {pk_[3]:+.2f} | imaginé, but sans main {pk_[4]:+.2f} || imaginé ↔ vu {pk_[2]:+.2f} || poussées jugées meilleures que rester : imaginé {pk_[5]:.0%}, vu {pk_[6]:.0%}, en vrai (distance) {pk_[7]:.0%}", flush=True)
                         print(f"   CLASSEMENT (cumul sur {len(RANK_)} situations) — accord avec le vrai monde / rang réel du plan qu'il préfère (0 % = le meilleur) / ce plan fait-il mieux que rester / son coût réel ÷ rester :")
                         for (nm_, *_), r_ in zip(RANKV, rk_): print(f"      {nm_:>46s} | accord {r_[0]:+.2f} | rang {r_[1]:4.0%} | mieux que rester {r_[2]:4.0%} | {r_[3]:.2f}", flush=True)
                     try:
