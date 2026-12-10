@@ -228,6 +228,7 @@ def snd_report(L, Hh, log, ks=("ah", "ar", "a0", "pj", "pjr"), nom="OUÏE"):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--episodes", type=int, default=60); p.add_argument("--diag", type=int, default=30)
+    p.add_argument("--gh_mode", type=int, default=2, help="--goal_hand 2 : 0 = cases à changer, dernière image du plan ; 1 = toutes les cases, dernière image ; 2 = toutes les cases, à CHAQUE pas du plan")
     p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
@@ -735,8 +736,11 @@ def main():
                 bg_ = {k_: x_.expand(K_, *x_.shape[1:]).clone() for k_, x_ in b1.items()}; bg_["X"] = torch.from_numpy((Xg_ * 255).round().astype(np.uint8))
                 vr_ = torch.from_numpy(np.where((fr <= t + hh) & (md == 0))[0]).to(dev)[None].expand(K_, -1)
                 with torch.no_grad():
-                    tg_, _ = to_tok0(bg_, st, v, P_, dev); zgk_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)[:, -npf:]
-                return ((zi.float() - zgk_.float()) ** 2).sum(-1)[:, gmask].mean(-1)
+                    tg_, _ = to_tok0(bg_, st, v, P_, dev); zga_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)
+                if zi.dim() == 4:                 # --gh_mode 2 : TOUTES les cases, à CHAQUE pas du plan (arriver tôt vaut mieux qu'arriver tard ; jeter l'objet hors des cases « à changer » ne paie plus)
+                    return ((zi.float() - zga_[:, -zi.size(1) * npf:].reshape(K_, zi.size(1), npf, -1).float()) ** 2).sum(-1).mean((1, 2))
+                e_ = ((zi.float() - zga_[:, -npf:].float()) ** 2).sum(-1)
+                return e_.mean(-1) if a.gh_mode == 1 else e_[:, gmask].mean(-1)
             if judge is not None: return judge(zi, zg_all[t + hh][None].expand(len(zi), -1, -1))   # JUGE APPRIS : gestes qui séparent la scène imaginée du but
             e_ = ((zi.float() - zg_all[t + hh][None]) ** 2).sum(-1)
             if a.thing_cost and om is not None and cand is not None:      # --thing_cost : comparer là où il y a une CHOSE (imaginée ou voulue), pas tout le décor
@@ -774,7 +778,9 @@ def main():
                 vr = torch.from_numpy(np.where((fr <= t + Hh) & (md == 0))[0]).to(dev)[None].expand(K, -1)
                 with torch.no_grad():
                     tkr, _ = to_tok0(bK, st, v, P_, dev)
-                    return gcost(teachN(torch.gather(tkr, 1, vr.unsqueeze(-1).expand(-1, -1, tkr.size(-1))), vr)[:, -npf:], Hh, cand)   # (cand : le MÊME coût qu'avec l'imagination, --thing_cost compris)
+                    zr_ = teachN(torch.gather(tkr, 1, vr.unsqueeze(-1).expand(-1, -1, tkr.size(-1))), vr)
+                    if a.goal_hand == 2 and a.gh_mode == 2: return gcost(zr_[:, -Hh * npf:].reshape(K, Hh, npf, -1), Hh, cand)
+                    return gcost(zr_[:, -npf:], Hh, cand)   # (cand : le MÊME coût qu'avec l'imagination, --thing_cost compris)
             with torch.no_grad():
                 if a.cost_all and not raw:                               # coût à CHAQUE pas du plan (arriver tôt, pas « plus tard ») : (K, Hh, 4)
                     r_ = read(imagine(ctx.expand(K * Hh, -1, -1), tis.repeat(K, 1), cmd.repeat_interleave(Hh, 0), ci.expand(K * Hh, -1))).view(K, Hh, 4)
@@ -786,7 +792,7 @@ def main():
                 with torch.no_grad():
                     au_ = LN(tgt(tok, torch.arange(tok.size(1), device=dev)[None]))[:, nv + t].expand(K, -1) if om.audio else None      # ce qu'il ENTEND maintenant (latent d'ouïe)
                     pl, _, _, (AF, AB, SNp) = om.roll(zt.float().expand(K, -1, -1), cmd, tok[:, nv + 2 * T:, :4].expand(K, -1, -1), tok[:, nv + T:nv + 2 * T, :8].expand(K, -1, -1), t, Hh, aud=au_, sens=sens_now(K))
-                    c_ = gcost(pl[-1], Hh, cand)
+                    c_ = gcost(torch.stack(pl, 1) if (a.goal_hand == 2 and a.gh_mode == 2 and len(pl) == Hh) else pl[-1], Hh, cand)
                     if a.sound_w > 0 and om.audio:   # ENVIE DE FAIRE DU BRUIT AVEC QUELQUE CHOSE : son imaginé avec la scène − son que ferait son corps seul, sommé sur le plan
                         e_ = torch.stack([(x - y).abs().mean(-1) for x, y in zip(AF, AB)]).sum(0)
                         c_ = (c_ - c_.mean()) / (c_.std() + 1e-6) - a.sound_w * (e_ - e_.mean()) / (e_.std() + 1e-6)
