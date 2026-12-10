@@ -232,6 +232,7 @@ def main():
     p.add_argument("--plan_commit", type=int, default=1, help="avec --plan_best 1 : nombre de gestes du plan choisi joués avant de replanifier (1 = replanifie à chaque geste)")
     p.add_argument("--gh_alpha", type=float, default=1.0, help="--goal_hand 2 : part du trajet commandé que fait la main dans l'image-but"); p.add_argument("--gh_arm", type=int, default=0, help="--goal_hand 2 : 1 = main du but là où son bras imaginé la sent")
     p.add_argument("--rank_diag", type=int, default=0, help="avec --autopsy (sans --real_wm) : à chaque relevé, 128 plans au hasard notés par son coût IMAGINÉ selon plusieurs façons de traiter la main, comparés au coût vu dans le vrai monde")
+    p.add_argument("--plan_avg", type=int, default=0, help="avec --plan_best 1 : 1 = joue le chemin MOYEN des meilleurs plans ; 2 = moyenne de tous les plans essayés pondérée par leur note (--avg_t = largeur)"); p.add_argument("--avg_t", type=float, default=0.5)
     p.add_argument("--plan_best", type=int, default=0, help="1 = joue le 1er geste du MEILLEUR plan trouvé (pas de la moyenne des meilleurs) et garde ce plan comme point de départ au geste suivant")
     p.add_argument("--autopsy", type=int, default=0, help="tous les N gestes : SON coût pour des plans connus (rester, son plan, oracle contourner-pousser, main vers le T / le but) et leur effet réel")
     p.add_argument("--plan_c", type=int, default=3); p.add_argument("--plan_h", type=int, default=6); p.add_argument("--plan_seg", type=int, default=2)
@@ -933,6 +934,7 @@ def main():
                     if kp_ is not None and it_ == 0: cand = cand.clone(); cand[0] = kp_; seg[0] = mu_   # la suite de son plan précédent est rejugée telle quelle
                     c_ = cost(cand)
                     if a.plan_best and float(c_.min()) < bc_: bc_ = float(c_.min()); bp_ = cand[c_.argmin()].clone()
+                    if a.plan_avg == 2: AC_ = (AC_ if it_ else []) + [cand.clone()]; AV_ = (AV_ if it_ else []) + [c_.float()]
                     if a.reach_diag and it_ == 0 and (env.t - a.plan_c) % 5 == 0:    # PORTÉE : parmi les plans du 1er tirage, combien toucheraient VRAIMENT l'objet ? son coût le voit-il ?
                         tc_ = []
                         Xk = env.X, env.XN; env.X = env.XN = np.zeros(0, np.float32)
@@ -1020,6 +1022,9 @@ def main():
                             r_ = play_(pl, 2 * Hh if k_.startswith("oracle") else 0)
                             print(f"      {k_:>30s} | SON coût {cc:.4f} ({cc / cs_[0]:5.2f} × rester) | pour de vrai après {Hh} gestes : couverture {r_[0][0]:.0%}, T déplacé de {r_[0][2]:.1f} px, à {r_[0][3]:.1f} px du but" + ("".join(f" ; après {(i + 1) * Hh} gestes : {x[0]:.0%}, à {x[3]:.1f} px" for i, x in enumerate(r_) if i > 0)), flush=True)
                     finally: env.X, env.XN = Xk
+                if a.plan_avg == 1 and a.plan_best: bp_ = mu_.repeat_interleave(rep, 0)[:Hh].clone()   # --plan_avg 1 : le chemin MOYEN des meilleurs plans (idée user : la moyenne gomme le flou des plans longs)
+                elif a.plan_avg == 2 and a.plan_best:                                                  # --plan_avg 2 : moyenne de TOUS les plans essayés, pondérée par leur note de fin
+                    ca_, cv_ = torch.cat(AC_), torch.cat(AV_); w_ = torch.softmax(-(cv_ - cv_.min()) / (cv_.std() * a.avg_t + 1e-9), 0); bp_ = (w_[:, None, None] * ca_.float()).sum(0).to(ca_.dtype)
                 act = mu_[0].cpu().numpy()
                 if a.plan_best and bp_ is not None and a.plan_commit > 1:
                     nc_ = min(a.plan_commit, len(bp_)); env._cq = [bp_[i].cpu().numpy() for i in range(1, nc_)]
