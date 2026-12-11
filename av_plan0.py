@@ -15,7 +15,7 @@ Repères phase 2 (autre monde, 2 disques) : hasard 0.201 / 2 %, oracle 0.145 / 1
 
   python av_plan0.py --ckpt /content/drive/MyDrive/jepa_runs/phase0.pt
 """
-import argparse, copy, math, time
+import argparse, copy, math, os, time
 import numpy as np, torch, torch.nn.functional as F
 from av_jepa import PAL, SPF, SR, band_matrix, render_audio, hum_signal
 from av_world0 import gen_world0, cont_sound, SHOULDER
@@ -615,10 +615,11 @@ def main():
         assert a.goal_img and a.read_level == "top", "--objimag : avec --goal_img (but en image) et l'étage du haut"
         print(f"IMAGINATION PAR OBJET : {a.objimag} (pas {cko['it']}) à la place de l'ancienne imagination pour le coût", flush=True)
     jd3 = None
-    if a.judge == 3:                            # ---------- JUGE QUI LIT L'IMAGINÉ (av_judge3.py, 10 déc. 2026) : appris sur le jeu libre, cible = ce que son œil dirait de la vraie scène
+    if a.judge in (3, 4):                            # ---------- JUGE QUI LIT L'IMAGINÉ (av_judge3.py, 10 déc. 2026) : appris sur le jeu libre, cible = ce que son œil dirait de la vraie scène
         assert om is not None and a.goal_hand == 2 and a.gh_mode == 1, "--judge 3 : avec --objimag, --goal_hand 2 et --gh_mode 1"
-        from av_judge3 import build_judge3
-        jd3 = build_judge3(tgt, om, cfg, st, dev, n=a.judge_n, steps=a.judge_steps, seeds=a.judge_seeds, file=a.judge_file, log=lambda s_: print(s_, flush=True))
+        from av_judge3 import build_judge3, build_judge4
+        if a.judge == 4 and not (a.judge_file and os.path.exists(a.judge_file)): jd3 = build_judge4(Push0, tgt, om, cfg, st, dev, n=a.judge_n, steps=a.judge_steps, seeds=a.judge_seeds, file=a.judge_file, log=lambda s_: print(s_, flush=True))   # 4 : appris à COMPARER les suites d'une même scène (monde sans T)
+        else: jd3 = build_judge3(tgt, om, cfg, st, dev, n=a.judge_n, steps=a.judge_steps, seeds=a.judge_seeds, file=a.judge_file, log=lambda s_: print(s_, flush=True))
     sens_rd = None
     if a.sens_reader:                           # ---------- ÉTAPE 7 : petit lecteur de ses sens IMAGINÉS, appris sur son jeu libre (cible = son vrai toucher)
         assert om is not None and getattr(om, "senses", 0), "--sens_reader : avec une imagination par objet à TOUS LES SENS (--objimag self, bébé v2)"
