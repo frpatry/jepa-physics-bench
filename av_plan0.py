@@ -1058,7 +1058,7 @@ def main():
                                 a._cells = None; a.real_wm = 0; cost(cp_); Ei_ = a._cells; a._cells = None; a.real_wm = 1; cost(cp_); Er_ = a._cells
                             finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref = sv_
                             if Ei_ is not None and Er_ is not None and len(Ei_) == len(cp_) == len(Er_):
-                                Ei_, Er_ = Ei_.float().cpu().numpy(), Er_.float().cpu().numpy(); cx_ = cxy.cpu().numpy(); cu_ = np.cumsum(cp_.cpu().numpy(), 1)
+                                Ei_, Er_ = Ei_.float().cpu().numpy(), Er_.float().cpu().numpy(); cx_ = (np.stack(np.meshgrid(np.arange(nP), np.arange(nP), indexing="ij"), -1).reshape(npf, 2)[:, ::-1] + 0.5) / nP; cu_ = np.cumsum(cp_.cpu().numpy(), 1)
                                 pool_ = lambda P__, A__: shape_alpha(env.kind, env.sz, A__, P__[0], P__[1], env.xx, env.yy, H).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.05
                                 box_ = lambda h__: np.abs(cx_ - h__[None]).max(-1) < 0.5 / nP + 0.85 * env.Rh
                                 t0_ = pool_(env.P, env.ang); gl_ = pool_(env.g, env.g_ang); CL_ = np.zeros((len(cp_), npf), np.int64)   # 0 fond, 1 main, 2 T, 3 but seul
