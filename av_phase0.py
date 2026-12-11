@@ -57,6 +57,22 @@ class Enc4(nn.Module):
         s.inp = nn.ModuleList([nn.Linear(k, d) for k in din]); s.mod = nn.Embedding(4, d); s.pos = nn.Embedding(nv + 3 * T, d)
         layer = nn.TransformerEncoderLayer(d, nh, d * 2, batch_first=True, activation="gelu", dropout=0.0)
         s.tr = nn.TransformerEncoder(layer, nl); s.ln = nn.LayerNorm(d)
+        s.loc, s.loc_layers, s.loc_t = 0, 2, 99                      # ŒIL LOCAL (--loc, 11 déc. 2026) : réglé après construction (cfg), copié dans l'œil-cible
+    def _fwd_loc(s, x, md, idx, levels):
+        """ŒIL LOCAL (--loc R, 11 déc. 2026 ; leçon d'octobre : v7 « strict », portée limitée) : une case de vue n'écoute que les cases à ≤ R cases d'elle
+        dans les --loc_layers premières couches, puis plus qu'ELLE-MÊME (à travers le temps, ≤ --loc_t images) -> portée totale R × loc_layers cases ;
+        les autres sens restent comme avant (séparés si sep). La case ne peut décrire que son voisinage : l'objet habite ses cases."""
+        npf = s.nv // s.T; nP = int(round(npf ** 0.5)); isv = idx < s.nv; cell, fr = idx % npf, idx // npf
+        ry, rx = cell // nP, cell % nP
+        dyx = torch.maximum((ry.unsqueeze(2) - ry.unsqueeze(1)).abs(), (rx.unsqueeze(2) - rx.unsqueeze(1)).abs())
+        vv = isv.unsqueeze(2) & isv.unsqueeze(1); near_t = (fr.unsqueeze(2) - fr.unsqueeze(1)).abs() <= s.loc_t
+        base = (md.unsqueeze(2) == md.unsqueeze(1)) if s.sep else torch.ones_like(vv)
+        mk = lambda R: (base & (~vv | ((dyx <= R) & near_t))).unsqueeze(1)
+        m_loc, m_self = mk(s.loc), mk(0); low = None
+        for i, L in enumerate(s.tr.layers):
+            x = _layer_masked(L, x, m_loc if i < s.loc_layers else m_self)
+            if i + 1 == s.lv: low = x
+        return (s.ln(x), low) if levels else s.ln(x)
     def modality(s, idx): return (idx >= s.nv).long() + (idx >= s.nv + s.T).long() + (idx >= s.nv + 2 * s.T).long()
     def run(s, x, allow=None):
         """les étages un par un -> (sortie du haut, sortie de l'étage lv ou None)."""
@@ -69,6 +85,7 @@ class Enc4(nn.Module):
         md = s.modality(idx); e = 0
         for k, lin in enumerate(s.inp): e = e + (md == k).unsqueeze(-1) * lin(tok[..., :s.din[k]])
         x = e + s.mod(md) + s.pos(idx)
+        assert not (s.loc and s.nreg), "œil local : sans cases résumé"
         if s.nreg:                                                     # CASES RÉSUMÉ en tête, comptées comme de la vue (même groupe d'attention)
             vis = None
             if s.reg_frame:                                            # une série par IMAGE : la case résumé de l'image t ne lit que l'image t
@@ -84,6 +101,7 @@ class Enc4(nn.Module):
             top, low = out if levels else (out, None)
             res = (top[:, R:], low[:, R:]) if levels else top[:, R:]
             return (res, top[:, :R]) if regs else res
+        if s.loc: return s._fwd_loc(x, md, idx, levels)
         return s._fwd(x, md, levels)
     def _fwd(s, x, md, levels, vis=None):
         if vis is not None and not s.sep:
@@ -298,8 +316,10 @@ def baby_from_cfg(cfg, dev):
     """reconstruit le bébé d'un instantané (toutes options) — pour les scripts d'examen / de planification.
     Fixe aussi la longueur des séquences du module (T) à celle de l'instantané."""
     global T; T = int(cfg.get("T", 16)); P = cfg["P"]; npf = (H // P) ** 2
-    return Baby0(cfg["din"], T * npf, npf, cfg["d"], cfg["nl"], cfg["nh"], cfg["pred_layers"], bool(cfg["sep"]), cfg.get("inv_head", "attn"),
+    b_ = Baby0(cfg["din"], T * npf, npf, cfg["d"], cfg["nl"], cfg["nh"], cfg["pred_layers"], bool(cfg["sep"]), cfg.get("inv_head", "attn"),
                  bool(cfg.get("resid", 0)), bool(cfg.get("std_tgt", 0)), bool(cfg.get("split", 0)), int(cfg.get("levels", 0)), int(cfg.get("regs", 0)), bool(cfg.get("reg_frame", 0)), bool(cfg.get("causal", 0)), int(cfg.get("goal_k", 0)), int(cfg.get("mv", 0)), int(cfg.get("co", 0)), int(cfg.get("fl", 0)), int(cfg.get("oi", 0))).to(dev)
+    b_.enc.loc, b_.enc.loc_layers, b_.enc.loc_t = int(cfg.get("loc", 0)), int(cfg.get("loc_layers", 2)), int(cfg.get("loc_t", 99))   # ŒIL LOCAL
+    return b_
 
 # ---------------------------------------------------------------- données -> tokens
 def layout(nv, npf):
@@ -644,6 +664,10 @@ def main():
     p.add_argument("--ctx_ramp", type=int, default=5000)
     p.add_argument("--freeze_eye", type=int, default=0, help="1 = ŒIL GELÉ (période critique) : l'encodeur repris ne change plus (ni EMA, ni SIGReg) ; seuls le prédicteur et la tête de contingence apprennent")
     p.add_argument("--start_it", type=int, default=0, help="avec un prédicteur NEUF : repartir à ce pas (ex. 22000 = début de 0d) même si l'œil vient d'un instantané plus avancé")
+    p.add_argument("--loc", type=int, default=0, help="ŒIL LOCAL (11 déc. 2026 ; --far_diag de av_plan0 : dans bebe4 chaque case porte la scène entière, l'objet n'habite pas ses cases) : "
+                   "une case de vue n'écoute que les cases à ≤ R cases d'elle dans les --loc_layers premières couches, puis plus qu'elle-même ; 0 = œil global (avant)")
+    p.add_argument("--loc_layers", type=int, default=2, help="nombre de couches à rayon --loc (portée totale = loc × loc_layers cases ; octobre : v6 rayon 1 × 6 couches = toute l'image -> se globalise ; v7 portée 2 = reste local)")
+    p.add_argument("--loc_t", type=int, default=99, help="œil local : une case écoute son voisinage sur ≤ loc_t images d'écart (99 = toute la séquence)")
     p.add_argument("--world_end", type=int, default=0, help="PROLONGATION : le monde suit son calendrier jusqu'à ce pas puis reste FIGÉ (réglages de fin de 0e) ; 0 = jusqu'à --total")
     p.add_argument("--lr_restart", type=int, default=0, help="PROLONGATION : à partir de ce pas, nouveau cycle du taux (montée sur 1000 pas puis cosinus jusqu'à --total), pic = --lr_peak × lr")
     p.add_argument("--lr_peak", type=float, default=0.3)
@@ -683,6 +707,7 @@ def main():
     print(f"sonde PIXELS bruts (repère) : main {probes['pix'][0]:.1f} %, objet {probes['pix'][1]:.1f} % de la largeur ({time.time() - t0:.0f}s)", flush=True)
     torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0) * (2 if a.oi_v2 else 1)).to(dev)
     if a.oi_w > 0 and a.oi_v2: m.oi.mv_on = bool(a.oi_gate)
+    m.enc.loc, m.enc.loc_layers, m.enc.loc_t = a.loc, a.loc_layers, a.loc_t      # ŒIL LOCAL (avant la copie : l'œil-cible est local aussi)
     tgt = copy.deepcopy(m.enc).eval()
     for p_ in tgt.parameters(): p_.requires_grad_(False)
     if a.freeze_eye:
@@ -699,7 +724,7 @@ def main():
                             + ([{"params": o2params, "oi": True, "weight_decay": 0.0}] if o2params else []), a.lr, weight_decay=0.05)   # (têtes v2 : groupe à part, en dernier — absent d'un optimiseur v1 repris)
     cfg = dict(P=a.P, d=a.d, nl=a.nl, nh=a.nh, pred_layers=a.pred_layers, sep=a.sep, din=din, budgets=bud, world="av_world0", inv_head=a.inv_head,
                resid=a.resid, std_tgt=a.std_tgt, wkw=wkw, T=T, blocks=a.blocks, surprise_w=a.surprise_w, split=a.split, freeze_eye=a.freeze_eye, ctx_w=a.ctx_w, motion_w=a.motion_w, ctx_on=a.ctx_on, levels=a.levels, low_w=a.low_w, regs=a.regs, reg_frame=a.reg_frame, causal=a.causal, fut_share=a.fut_share, touch_share=a.touch_share, blind=a.blind, curious=a.curious, goal_k=a.goal_k if a.goal_w > 0 else 0, goal_nohand=a.goal_nohand, mv=int(a.move_w > 0), mv_thr=a.move_thr, mv_pos=a.move_pos, co=int(a.comove_w > 0))
-    cfg["fl"] = int(a.flow_w > 0); cfg["hand_hidden"] = a.hand_hidden; cfg["scale1_share"] = a.scale1_share; cfg["oi"] = int(a.oi_w > 0) * (2 if a.oi_v2 else 1); cfg["womb"] = a.womb
+    cfg["loc"], cfg["loc_layers"], cfg["loc_t"] = a.loc, a.loc_layers, a.loc_t; cfg["fl"] = int(a.flow_w > 0); cfg["hand_hidden"] = a.hand_hidden; cfg["scale1_share"] = a.scale1_share; cfg["oi"] = int(a.oi_w > 0) * (2 if a.oi_v2 else 1); cfg["womb"] = a.womb
     state = dict(it=0, hist=[], exams=[])
     fresh_opt = False
     if os.path.exists(a.ckpt):
