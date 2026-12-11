@@ -252,6 +252,8 @@ def main():
     p.add_argument("--n_read", type=int, default=6000); p.add_argument("--read_steps", type=int, default=4000)
     p.add_argument("--dump_n", type=int, default=0, help="enregistre les N premiers épisodes MPC (gestes + positions IMAGINÉES) pour les animations")
     p.add_argument("--task", type=str, default="objet", choices=["pusht", "objet", "main", "main_loin", "toucher", "bouger", "direction", "bol"], help="bol : pousser le BLOC dans le BOL (anneau gris visible autour de la cible) ; main / main_loin : SA MAIN sur un point (pièce vide, 0.15–0.35 / 0.35–0.6) ; toucher : toucher un objet immobile")
+    p.add_argument("--where_diag", type=int, default=0, help="avec --rank_diag : OÙ SON IMAGINATION MET-ELLE LE T ? (11 déc. 2026) pour des plans qui poussent vraiment, la scène imaginée est comparée (dans ses latents) "
+                   "à ce que son œil verrait avec le T à une part α de son vrai trajet (α = −1 … 1.5 ; 0 = pas bougé, 1 = là où il finit en vrai) ; contrôle = la vraie scène (doit donner 1) ; plans qui ne touchent pas : faux trajet de 4 px (doit donner 0)")
     p.add_argument("--obj_diag", type=int, default=0, help="1 = diag de l'objet dans l'imagination (2b) puis arrêt")
     p.add_argument("--obj_diag_fig", type=str, default="/content/obj_diag.png")
     p.add_argument("--plan_hs", type=str, default="", help="balayage d'horizons pour le MPC, ex. 1,2,6 (même lecteur, un seul chargement)")
@@ -889,7 +891,7 @@ def main():
             zn, zg, za = goal_encode(m.enc, tok, tkg, tp, Kp_, nv, npf, T, fr)
             pr = m.goal(zn, zg, za, Kp_)[0, :Kp_].float() * 0.05      # commandes normalisées -> gestes bruts (cmd = geste / 0.05)
         return pr.clamp(-VMAX, VMAX)
-    PUSH_ = []; RANK_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
+    PUSH_ = []; RANK_ = []; WHERE_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
                          ("main du but immobile", 2, 0.0, 0), ("main du but là où son bras imaginé la sent", 2, 1.0, 1), ("but sans main, cases à changer", 0, 1.0, 0))
     def real_cost(env, cand):
         out = []
@@ -1001,12 +1003,31 @@ def main():
                         hv_ = env.P - env.Hp; dn_ = float(np.linalg.norm(hv_)) + 1e-9; rg_ = np.random.default_rng(1000 * ep + env.t)   # PLANS QUI POUSSENT : la main traverse l'endroit du T (angle et vitesse variés)
                         an_ = rg_.normal(0, 0.5, 127); sp_ = np.minimum(VMAX, (dn_ + rg_.uniform(0, 8.0 / H, 127)) / Hh); ca_, sa_ = np.cos(an_), np.sin(an_)
                         dr_ = np.stack([ca_ * hv_[0] - sa_ * hv_[1], sa_ * hv_[0] + ca_ * hv_[1]], 1) / dn_ * sp_[:, None]
-                        cp_ = torch.cat([torch.zeros(1, Hh, 2, device=dev), torch.from_numpy(dr_).float().to(dev)[:, None].expand(-1, Hh, -1)]); mv_, dg_ = [], []
+                        cp_ = torch.cat([torch.zeros(1, Hh, 2, device=dev), torch.from_numpy(dr_).float().to(dev)[:, None].expand(-1, Hh, -1)]); mv_, dg_, EP_ = [], [], []
                         for cc in cp_.cpu().numpy():
                             e2 = copy.deepcopy(env)
                             for ac in cc: e2.step(ac, render=False)
-                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(-e2.coverage())   # repère = couverture réelle après le plan (signe : petit = bon)
+                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(-e2.coverage()); EP_.append((e2.P.copy(), e2.ang))   # repère = couverture réelle après le plan (signe : petit = bon)
                         mv_, dg_ = np.array(mv_), np.array(dg_); sl_ = mv_ >= 1.5
+                        if a.where_diag:                                        # (sans --judge) OÙ SON IMAGINATION MET-ELLE LE T ?
+                            AL_ = np.array([-1.0, -0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]); ks_ = list(rg_.permutation(np.where(sl_)[0])[:10]); kn_ = list(rg_.permutation(np.where(mv_[1:] < 0.2)[0] + 1)[:3])
+                            sv_ = (a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g.copy(), env.g_ang); a.goal_hand, a.gh_mode, a.imag_ref = 2, 1, 0
+                            try:
+                                for k_ in ks_ + kn_:
+                                    psh_ = k_ in ks_; P1_, A1_ = EP_[k_] if psh_ else (env.P + 4.0 / H * dr_[k_ - 1] / (np.linalg.norm(dr_[k_ - 1]) + 1e-9), env.ang); ci_, cr_ = [], []
+                                    for al_ in AL_:
+                                        env.g = np.clip(env.P + al_ * (P1_ - env.P), env.rc, 1 - env.rc).astype(np.float32); env.g_ang = float(env.ang + al_ * (A1_ - env.ang))
+                                        a.real_wm = 0; ci_.append(float(cost(cp_[k_:k_ + 1])[0])); a.real_wm = 1; cr_.append(float(cost(cp_[k_:k_ + 1])[0]))
+                                    WHERE_.append((float(psh_), mv_[k_], abs(A1_ - env.ang) * 180 / math.pi, AL_[int(np.argmin(ci_))], AL_[int(np.argmin(cr_))]))
+                            finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g, env.g_ang = sv_
+                            W_ = np.array(WHERE_); wp_ = W_[W_[:, 0] > 0]; wn_ = W_[W_[:, 0] == 0]
+                            if len(wp_) and len(wn_):
+                                ln_ = lambda x_: f"α moyen {x_[:, 3].mean():+.2f} | ≤ 0 (pas bougé ou à l'envers) {float((x_[:, 3] <= 0).mean()):.0%} | 0.25–0.5 {float(((x_[:, 3] > 0) & (x_[:, 3] < 0.75)).mean()):.0%} | ≥ 0.75 {float((x_[:, 3] >= 0.75).mean()):.0%}"
+                                print(f"   OÙ SON IMAGINATION MET LE T, horizon {Hh} — {len(wp_)} plans qui poussent (vrai trajet médian {np.median(wp_[:, 1]):.1f} px, rotation médiane {np.median(wp_[:, 2]):.0f}°) : {ln_(wp_)} || contrôle vraie scène : α moyen {wp_[:, 4].mean():+.2f}, = 1 dans {float((wp_[:, 4] == 1).mean()):.0%}", flush=True)
+                                for lo_, hi_ in ((1.5, 3), (3, 6), (6, 99)):
+                                    b_ = wp_[(wp_[:, 1] >= lo_) & (wp_[:, 1] < hi_)]
+                                    if len(b_): print(f"      trajet réel {lo_}–{hi_} px ({len(b_)}) : {ln_(b_)}", flush=True)
+                                print(f"      plans qui NE TOUCHENT PAS ({len(wn_)}, faux trajet de 4 px) : α moyen {wn_[:, 3].mean():+.2f} | = 0 dans {float((wn_[:, 3] == 0).mean()):.0%} || contrôle vraie scène : = 0 dans {float((wn_[:, 4] == 0).mean()):.0%}", flush=True)
                         if sl_.sum() >= 8 and float(np.linalg.norm(env.P - env.g)) * H <= 6.0:   # T à 6 px du but au plus (au-delà son coût est presque plat)
                             sv_ = (a.real_wm, a.goal_hand); a.real_wm, a.goal_hand = 1, 2
                             try:
