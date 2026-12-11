@@ -320,6 +320,7 @@ def main():
                    "et le toucher) ni dans l'image-but — sans réentraînement ; les GIF, eux, montrent toujours la main")
     p.add_argument("--mask_hand", type=int, default=0, help="1 = la comparaison au but (--goal_img sans juge) IGNORE les cases où sera sa main après le geste "
                    "(position connue par le bras : main sentie + gestes du plan) ; 2 = sous sa main le monde est supposé INCHANGÉ (1 laissait « cacher l'erreur avec sa main »)")
+    p.add_argument("--imag_ref", type=int, default=0, help="1 = SANS ENTRAÎNEMENT (10 déc. 2026) : la scène imaginée est corrigée de l'écart de fond imaginé − vu, mesuré sur le plan « rester » (écart ≈ 105 quand tout est juste, contre ≈ 0.6 pour un objet déplacé)")
     p.add_argument("--judge_file", type=str, default="", help="--judge 3 : fichier du juge (rechargé s'il existe, sinon appris puis enregistré)")
     p.add_argument("--judge_n", type=int, default=3000, help="séquences de jeu libre du juge"); p.add_argument("--judge_steps", type=int, default=3000); p.add_argument("--judge_seeds", type=int, default=3)
     p.add_argument("--move_diag", type=int, default=0, help="1 = TEST DU SENS DU MOUVEMENT seulement (av_move_diag.py, étape 4 du plan du 2026-11-10) : bébé gelé, une petite tête dit dans "
@@ -739,6 +740,16 @@ def main():
                 if hh < Hh: cx = torch.cat([cx, (o.float() * cs_ + cm_).to(cx.dtype)], 1); cid = torch.cat([cid, fidx[hh - 1][None].expand(K, -1)], 1)
             return out
         cxy = (torch.stack(torch.meshgrid(torch.arange(nP), torch.arange(nP), indexing="ij"), -1).reshape(npf, 2).flip(-1).float().to(dev) + 0.5) / nP   # centres des cases (x, y)
+        ir_c = {}
+        def imag_ref():                         # --imag_ref : l'écart de FOND entre ce qu'il imagine et ce qu'il voit, mesuré sur le plan « rester » (il imagine que rien ne bouge / son œil voit la dernière image répétée) -> (1, npf, d)
+            if "d" not in ir_c:
+                with torch.no_grad():
+                    c0_ = cmd0.clone(); c0_[:, t + 1:] = 0; bS = {k_: x_.clone() for k_, x_ in b1.items()}; bS["X"][:, t + 1:] = bS["X"][:, t:t + 1]
+                    au_ = LN(tgt(tok, torch.arange(tok.size(1), device=dev)[None]))[:, nv + t] if om.audio else None
+                    zs_ = om.roll(zt.float(), c0_, tok[:, nv + 2 * T:, :4], tok[:, nv + T:nv + 2 * T, :8], t, Hh, aud=au_, sens=sens_now(1))[0][-1].float()
+                    vr_ = torch.from_numpy(np.where((fr <= t + Hh) & (md == 0))[0]).to(dev)[None]; tS, _ = to_tok0(bS, st, v, P_, dev)
+                    ir_c["d"] = zs_ - teachN(torch.gather(tS, 1, vr_.unsqueeze(-1).expand(-1, -1, tS.size(-1))), vr_)[:, -npf:].float()
+            return ir_c["d"]
         def gcost(zi, hh, cand=None):           # zi (K, npf, dR) imaginé à t+hh -> écart au but, sur les cases qui doivent changer
             if a.goal_hand == 2 and cand is not None:   # BUT AVEC MA MAIN LÀ OÙ ELLE SERA (10 déc. 2026) : image-but redessinée par plan, la main (sentie par le bras + gestes du plan) suit le trajet du plan -> la main s'annule, reste le T
                 K_ = len(zi); cu_ = np.cumsum(cand.cpu().numpy(), 1); h0_ = env.PROP[env.t, :2]; Xg_ = np.repeat(EX[s0:s0 + T][None], K_, 0).copy()
@@ -759,6 +770,7 @@ def main():
                     tg_, _ = to_tok0(bg_, st, v, P_, dev); zga_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)
                 if zi.dim() == 4:                 # --gh_mode 2 : TOUTES les cases, à CHAQUE pas du plan (arriver tôt vaut mieux qu'arriver tard ; jeter l'objet hors des cases « à changer » ne paie plus)
                     return ((zi.float() - zga_[:, -zi.size(1) * npf:].reshape(K_, zi.size(1), npf, -1).float()) ** 2).sum(-1).mean((1, 2))
+                if a.imag_ref and om is not None and not a.real_wm and zi.dim() == 3: zi = zi.float() - imag_ref()   # imaginé ramené au « grain » du vu (l'écart de fond s'annule)
                 if jd3 is not None and not a.real_wm:
                     with torch.no_grad(): return jd3(zi, zga_[:, -npf:])   # JUGE QUI LIT L'IMAGINÉ (la vraie scène, elle, garde l'écart de l'œil)
                 e_ = ((zi.float() - zga_[:, -npf:].float()) ** 2).sum(-1)
