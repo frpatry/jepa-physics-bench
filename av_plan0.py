@@ -320,6 +320,7 @@ def main():
                    "et le toucher) ni dans l'image-but — sans réentraînement ; les GIF, eux, montrent toujours la main")
     p.add_argument("--mask_hand", type=int, default=0, help="1 = la comparaison au but (--goal_img sans juge) IGNORE les cases où sera sa main après le geste "
                    "(position connue par le bras : main sentie + gestes du plan) ; 2 = sous sa main le monde est supposé INCHANGÉ (1 laissait « cacher l'erreur avec sa main »)")
+    p.add_argument("--judge_file", type=str, default="", help="--judge 3 : fichier du juge (rechargé s'il existe, sinon appris puis enregistré)")
     p.add_argument("--judge_n", type=int, default=3000, help="séquences de jeu libre du juge"); p.add_argument("--judge_steps", type=int, default=3000); p.add_argument("--judge_seeds", type=int, default=3)
     p.add_argument("--move_diag", type=int, default=0, help="1 = TEST DU SENS DU MOUVEMENT seulement (av_move_diag.py, étape 4 du plan du 2026-11-10) : bébé gelé, une petite tête dit dans "
                    "quelles cases le monde sans sa main aura changé après h gestes — lue sur le vrai futur (plafond), sur l'imaginé avec SES gestes et avec ceux d'un AUTRE ; puis s'arrête")
@@ -601,7 +602,7 @@ def main():
               f"| lecteur du RÉEL sur la même imagination : main {er[:, 1].mean():.2f} px, objet {er[:, 0].mean():.2f} px ({time.time() - tq:.0f}s)", flush=True)
         read = lambda z: ri_(z.float()) * sd + mu                        # l'imagination est lue par SON lecteur ; la perception garde read_now
     judge = None
-    if a.judge:                                 # ---------- JUGE APPRIS sur son jeu libre (aux horizons que le planificateur utilisera)
+    if a.judge in (1, 2):                                 # ---------- JUGE APPRIS sur son jeu libre (aux horizons que le planificateur utilisera)
         from av_judge import build_judge
         judge = build_judge(m, teachN, imagine, cfg, st, dev, dR, max(([int(x) for x in a.plan_hs.split(",")] if a.plan_hs else [a.plan_h]) + ([a.plan_h] if a.diag > 0 else [])), mode=a.judge,
                             plan_c=a.plan_c, n=a.judge_n, steps=a.judge_steps, seeds=a.judge_seeds, log=lambda s_: print(s_, flush=True))
@@ -612,6 +613,11 @@ def main():
         else: cko = torch.load(a.objimag, map_location=dev, weights_only=False); om = ObjImag(d, nP, T, **{k_: cko["cfg"].get(k_, 0) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev)   # toutes ses options de construction (9 déc. 2026 : flou, ancrage, main sentie étaient ignorés ici); om.load_state_dict(cko["m"]); om.eval()
         assert a.goal_img and a.read_level == "top", "--objimag : avec --goal_img (but en image) et l'étage du haut"
         print(f"IMAGINATION PAR OBJET : {a.objimag} (pas {cko['it']}) à la place de l'ancienne imagination pour le coût", flush=True)
+    jd3 = None
+    if a.judge == 3:                            # ---------- JUGE QUI LIT L'IMAGINÉ (av_judge3.py, 10 déc. 2026) : appris sur le jeu libre, cible = ce que son œil dirait de la vraie scène
+        assert om is not None and a.goal_hand == 2 and a.gh_mode == 1, "--judge 3 : avec --objimag, --goal_hand 2 et --gh_mode 1"
+        from av_judge3 import build_judge3
+        jd3 = build_judge3(tgt, om, cfg, st, dev, n=a.judge_n, steps=a.judge_steps, seeds=a.judge_seeds, file=a.judge_file, log=lambda s_: print(s_, flush=True))
     sens_rd = None
     if a.sens_reader:                           # ---------- ÉTAPE 7 : petit lecteur de ses sens IMAGINÉS, appris sur son jeu libre (cible = son vrai toucher)
         assert om is not None and getattr(om, "senses", 0), "--sens_reader : avec une imagination par objet à TOUS LES SENS (--objimag self, bébé v2)"
@@ -753,6 +759,8 @@ def main():
                     tg_, _ = to_tok0(bg_, st, v, P_, dev); zga_ = teachN(torch.gather(tg_, 1, vr_.unsqueeze(-1).expand(-1, -1, tg_.size(-1))), vr_)
                 if zi.dim() == 4:                 # --gh_mode 2 : TOUTES les cases, à CHAQUE pas du plan (arriver tôt vaut mieux qu'arriver tard ; jeter l'objet hors des cases « à changer » ne paie plus)
                     return ((zi.float() - zga_[:, -zi.size(1) * npf:].reshape(K_, zi.size(1), npf, -1).float()) ** 2).sum(-1).mean((1, 2))
+                if jd3 is not None and not a.real_wm:
+                    with torch.no_grad(): return jd3(zi, zga_[:, -npf:])   # JUGE QUI LIT L'IMAGINÉ (la vraie scène, elle, garde l'écart de l'œil)
                 e_ = ((zi.float() - zga_[:, -npf:].float()) ** 2).sum(-1)
                 return e_.mean(-1) if a.gh_mode == 1 else e_[:, gmask].mean(-1)
             if judge is not None: return judge(zi, zg_all[t + hh][None].expand(len(zi), -1, -1))   # JUGE APPRIS : gestes qui séparent la scène imaginée du but
