@@ -27,7 +27,7 @@ def judge3_data(tgt, om, cfg, st, dev, n=6000, per=2, nb=3, hmin=4, hmax=12, pla
         vi = torch.from_numpy(np.where((fr <= upto) & (md == 0))[0]).to(dev)[None].expand(len(tok), -1)
         return LN(tgt(torch.gather(tok, 1, vi.unsqueeze(-1).expand(-1, -1, tok.size(-1))), vi))[:, -npf:]
     wkw = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ")}; wkw.update(p_out=0.0, nohand=True)
-    rng = np.random.default_rng(seed); ZI, ZG, Y, C0, HH, SEQ = [], [], [], [], [], []; t_ = time.time()
+    rng = np.random.default_rng(seed); ZI, ZG, Y, C0, HH, SEQ, CT = [], [], [], [], [], [], []; t_ = time.time()
     for c0 in range(0, n, 500):
         w = to_np([gen_world0(min(500, n - c0), "0e", T, H, seed=seed + c0 // 500, **wkw)])
         for i in range(0, len(w["X"]), bs):
@@ -47,9 +47,9 @@ def judge3_data(tgt, om, cfg, st, dev, n=6000, per=2, nb=3, hmin=4, hmax=12, pla
                 bg = {k: b[k].repeat_interleave(nb, 0) for k in KEYS}; bg["X"] = Xg.flatten(0, 1); tkg, _ = to_tok0(bg, st, v, P_, dev)
                 zg = torch.cat([eye(tkg[j:j + 64], f) for j in range(0, B * nb, 64)]).view(B, nb, npf, d)
                 Y.append(((zr[:, None] - zg) ** 2).sum(-1).mean(-1).cpu()); C0.append(((zi[:, None] - zg) ** 2).sum(-1).mean(-1).cpu())
-                ZI.append(zi.half().cpu()); ZG.append(zg.half().cpu()); HH.append(torch.full((B,), hh)); SEQ.append(torch.arange(c0 + i, c0 + i + B))
+                ZI.append(zi.half().cpu()); ZG.append(zg.half().cpu()); HH.append(torch.full((B,), hh)); SEQ.append(torch.arange(c0 + i, c0 + i + B)); CT.append(b["TOUCH"][:, t0 + 1:f + 1].abs().sum((1, 2)) > 0)   # a-t-il SENTI un contact pendant le plan ?
         log(f"   juge : jeu libre {min(c0 + 500, n)}/{n} | {time.time() - t_:.0f}s")
-    return torch.cat(ZI), torch.cat(ZG), torch.cat(Y), torch.cat(C0), torch.cat(HH), torch.cat(SEQ)
+    return torch.cat(ZI), torch.cat(ZG), torch.cat(Y), torch.cat(C0), torch.cat(HH), torch.cat(SEQ), torch.cat(CT)
 
 
 def build_judge3(tgt, om, cfg, st, dev, n=6000, steps=4000, seeds=2, file="", log=print):
@@ -60,23 +60,24 @@ def build_judge3(tgt, om, cfg, st, dev, n=6000, steps=4000, seeds=2, file="", lo
         sd = torch.load(file, map_location=dev, weights_only=False); nets = []
         for s_ in sd["nets"]: net = DistHead(d, npf).to(dev); net.load_state_dict(s_); net.eval(); nets.append(net)
         log(f"JUGE QUI LIT L'IMAGINÉ : rechargé de {file} ({len(nets)} têtes)"); return wrap(nets)
-    ZI, ZG, Y, C0, HH, SEQ = judge3_data(tgt, om, cfg, st, dev, n=n, log=log); N, nb = Y.shape; ly = torch.log1p(Y); mu, sg = float(ly.mean()), float(ly.std()) + 1e-6; yt = (ly - mu) / sg
-    tr = torch.where(SEQ < int(0.85 * n))[0]; te = torch.where(SEQ >= int(0.85 * n))[0]
+    ZI, ZG, Y, C0, HH, SEQ, CT = judge3_data(tgt, om, cfg, st, dev, n=n, log=log); N, nb = Y.shape; ly = torch.log1p(Y); mu, sg = float(ly.mean()), float(ly.std()) + 1e-6; yt = (ly - mu) / sg
+    tr = torch.where(SEQ < int(0.85 * n))[0]; te = torch.where(SEQ >= int(0.85 * n))[0]; trc, trn = tr[CT[tr]], tr[~CT[tr]]
     log(f"JUGE QUI LIT L'IMAGINÉ : {N} scènes imaginées de jeu libre × {nb} buts (horizons {int(HH.min())}..{int(HH.max())}) | écart de l'œil sur la vraie scène : médiane {float(Y.median()):.1f} "
-        f"(but = la scène d'arrivée elle-même : {float(Y[:, 0].median()):.1f}) | écart brut de l'imaginé : médiane {float(C0.median()):.1f} (but = arrivée : {float(C0[:, 0].median()):.1f}) | {time.time() - t_:.0f}s")
+        f"(but = la scène d'arrivée elle-même : {float(Y[:, 0].median()):.1f}) | écart brut de l'imaginé : médiane {float(C0.median()):.1f} (but = arrivée : {float(C0[:, 0].median()):.1f}) | plans où il a SENTI un contact : {float(CT.float().mean()):.0%} (écart de l'œil, médiane {float(Y[CT][:, 1:].median()):.2f} ; sans contact {float(Y[~CT][:, 1:].median()):.2f}) | {time.time() - t_:.0f}s")
     nets = []
     for seed in range(seeds):
         torch.manual_seed(seed); net = DistHead(d, npf).to(dev)
         opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=0.01); sch = torch.optim.lr_scheduler.OneCycleLR(opt, 1e-3, total_steps=steps, pct_start=0.05)
         for _ in range(steps):
-            s_ = tr[torch.randint(0, len(tr), (256,))]; k_ = torch.randint(0, nb, (256,))
+            s_ = torch.cat([trc[torch.randint(0, len(trc), (192,))], trn[torch.randint(0, len(trn), (64,))]]); k_ = torch.randint(0, nb, (256,))   # 3/4 de plans AVEC contact (là où un objet a pu bouger)
             l = F.smooth_l1_loss(net(ZI[s_].to(dev).float(), ZG[s_, k_].to(dev).float()), yt[s_, k_].to(dev)); opt.zero_grad(); l.backward(); opt.step(); sch.step()
         net.eval(); nets.append(net)
         with torch.no_grad(): pr = torch.stack([torch.cat([net(ZI[c].to(dev).float(), ZG[c, k].to(dev).float()).cpu() for c in te.split(512)]) for k in range(nb)], 1).numpy()
-        y, c0, hh = Y[te].numpy(), C0[te].numpy(), HH[te].numpy(); o = slice(1, None)        # (sans le but « scène d'arrivée », trop facile)
+        y, c0, hh = Y[te].numpy(), C0[te].numpy(), HH[te].numpy(); o = slice(1, None); ct = CT[te].numpy()        # (sans le but « scène d'arrivée », trop facile)
         dj, d0, dy = pr[:, o] - pr[:, :1], c0[:, o] - c0[:, :1], y[:, o]                       # « à quel point ce but est plus loin que là où j'arrive »
         log(f"   tête {seed} | jeu libre à part ({len(te)} scènes) — accord (rang) avec l'écart de l'œil sur la VRAIE scène : juge {spear(pr[:, o].ravel(), y[:, o].ravel()):+.2f} | écart brut de l'imaginé {spear(c0[:, o].ravel(), y[:, o].ravel()):+.2f}"
             f" || par horizon (juge / brut) : " + ", ".join(f"h={h_} {spear(pr[hh == h_][:, o].ravel(), y[hh == h_][:, o].ravel()):+.2f} / {spear(c0[hh == h_][:, o].ravel(), y[hh == h_][:, o].ravel()):+.2f}" for h_ in sorted(set(hh.tolist())) if (hh == h_).sum() > 20)
+            + f" || plans AVEC CONTACT seulement ({int(ct.sum())}) : juge {spear(pr[ct][:, o].ravel(), y[ct][:, o].ravel()):+.2f} / brut {spear(c0[ct][:, o].ravel(), y[ct][:, o].ravel()):+.2f}"
             + f" || buts PROCHES (écart vrai sous la médiane) : juge {spear(pr[:, o][dy < np.median(dy)], dy[dy < np.median(dy)]):+.2f} / brut {spear(c0[:, o][dy < np.median(dy)], dy[dy < np.median(dy)]):+.2f} | {time.time() - t_:.0f}s")
     if file: torch.save({"nets": [net.state_dict() for net in nets], "mu": mu, "sg": sg, "n": n, "steps": steps}, file); log(f"   juge enregistré : {file}")
     del ZI, ZG
