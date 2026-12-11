@@ -1064,8 +1064,8 @@ def main():
                                 t0_ = pool_(env.P, env.ang); gl_ = pool_(env.g, env.g_ang); CL_ = np.zeros((len(cp_), npf), np.int64)   # 0 fond, 1 main, 2 T, 3 but seul
                                 for k_ in range(len(cp_)):
                                     hm_ = box_(env.Hp) | box_(EP_[k_][2]) | box_(np.clip(env.Hp + cu_[k_, -1], env.Rh, 1 - env.Rh))
-                                    for q_ in range(len(cu_[k_])): hm_ |= box_(np.clip(env.Hp + cu_[k_, q_], env.Rh, 1 - env.Rh))
-                                    tm_ = t0_ | pool_(EP_[k_][0], EP_[k_][1]); c_ = np.zeros(npf, np.int64); c_[gl_] = 3; c_[tm_] = 2; c_[hm_] = 1; CL_[k_] = c_
+                                    for qq_ in range(len(cu_[k_])): hm_ |= box_(np.clip(env.Hp + cu_[k_, qq_], env.Rh, 1 - env.Rh))
+                                    tm_ = t0_ | pool_(EP_[k_][0], EP_[k_][1]); CL_[k_, gl_] = 3; CL_[k_, tm_] = 2; CL_[k_, hm_] = 1
                                 row_ = []
                                 for E_ in (Ei_, Er_):
                                     S_ = np.stack([(E_ * (CL_ == c_)).sum(1) / npf for c_ in range(4)], 1); tot_ = S_.sum(1); vv_ = float(tot_[sl_].var()) + 1e-12
