@@ -614,9 +614,9 @@ def main():
     if a.objimag:                               # ---------- IMAGINATION PAR OBJET (module sur l'œil gelé)
         from av_objimag import ObjImag
         if a.objimag == "self": assert hasattr(m, "oi"), "--objimag self : bébé v2 (imagination par objet dans le bébé)"; om = m.oi.eval(); cko = dict(it=ck["state"]["it"])   # bébé v2 : elle fait partie du bébé
-        else: cko = torch.load(a.objimag, map_location=dev, weights_only=False); om = ObjImag(d, nP, T, **{k_: cko["cfg"].get(k_, 0) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev)   # toutes ses options de construction (9 déc. 2026 : flou, ancrage, main sentie étaient ignorés ici); om.load_state_dict(cko["m"]); om.eval()
+        else: cko = torch.load(a.objimag, map_location=dev, weights_only=False); om = ObjImag(d, nP, T, **{k_: cko["cfg"].get(k_, 0) for k_ in ("gate", "audio", "senses", "anchor", "blur", "move", "head", "self_hand")}).to(dev); om.load_state_dict(cko["m"]); om.eval()   # toutes ses options de construction (9 déc. 2026 : flou, ancrage, main sentie étaient ignorés ici) ; ⚠ du 9 déc. 19:10 (c79c412) au 11 déc. le chargement des poids était resté DANS ce commentaire : module jamais chargé (poids au hasard) dans tous les essais « imagination » de ces deux jours
         assert a.goal_img and a.read_level == "top", "--objimag : avec --goal_img (but en image) et l'étage du haut"
-        print(f"IMAGINATION PAR OBJET : {a.objimag} (pas {cko['it']}) à la place de l'ancienne imagination pour le coût", flush=True)
+        print(f"IMAGINATION PAR OBJET : {a.objimag} (pas {cko['it']}) à la place de l'ancienne imagination pour le coût | poids chargés : somme des valeurs absolues {sum(float(q.abs().sum()) for q in om.parameters()):.1f} (fichier : {sum(float(x.float().abs().sum()) for k_, x in cko.get('m', {}).items() if k_ in dict(om.named_parameters())):.1f})", flush=True)
     jd3 = None
     if a.judge in (3, 4):                            # ---------- JUGE QUI LIT L'IMAGINÉ (av_judge3.py, 10 déc. 2026) : appris sur le jeu libre, cible = ce que son œil dirait de la vraie scène
         assert om is not None and a.goal_hand == 2 and a.gh_mode == 1, "--judge 3 : avec --objimag, --goal_hand 2 et --gh_mode 1"
