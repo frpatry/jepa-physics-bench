@@ -247,6 +247,10 @@ def main():
                    "à partir de la même scène imaginée ; --chain 1"); p.add_argument("--sens_w", type=float, default=1.0)
     p.add_argument("--sens_nce", type=float, default=0.0, help="poids d'une perte de CONTRASTE sur les sens imaginés (pilote 2, 14 nov. 2026) : le sens imaginé d'une scène doit ressembler au vrai sens de CETTE scène "
                    "plus qu'à celui des autres scènes du lot (écarts à la moyenne du lot des VRAIS sens) — sans elle il imite le sens « en moyenne » et une lecture trouvée sur le vrai ne marche pas sur l'imaginé")
+    p.add_argument("--scn_nce", type=float, default=0.0, help="poids d'une perte de CONTRASTE sur la SCÈNE imaginée (pilote du 11 déc. 2026, conception_reentrainement.md) : à chaque pas, la scène imaginée doit classer "
+                   "les vraies images de SA séquence (toutes remises à la même date : « rien n'a bougé », le T à d'autres endroits de son vrai trajet…) comme le fait la vraie scène de ce pas — même distance que le coût du planificateur, "
+                   "tout dans les latents ; une scène floue entre « pas bougé » et « poussé » ne suffit plus")
+    p.add_argument("--scn_tau", type=float, default=0.5, help="température du contraste de scène, en part de l'écart moyen entre deux vraies images d'une séquence du lot")
     p.add_argument("--chain", type=int, default=0, help="1 = PAS À PAS : le module d'un pas enchaîné k fois avec le geste de chaque pas (perte latente à chaque pas)")
     p.add_argument("--init", type=str, default="", help="module de départ (ex. objimag_D17s_v5.pt : horloge, lissage, groupes déjà appris)")
     p.add_argument("--long_pow", type=float, default=0.0, help="tirage des horizons ∝ k^long_pow (0 = uniforme ; 1 = les longs plus souvent)")
@@ -293,7 +297,7 @@ def main():
 
     if a.exam0: exam("au pas 0 (avant tout entraînement)")
     if a.exam0 == 2: return
-    S = Stream(0, a.bs, a.workers, 0.0, wkw=dict(wkw)); S.stage = "0e"; ma = None
+    S = Stream(0, a.bs, a.workers, 0.0, wkw=dict(wkw)); S.stage = "0e"; ma = None; msc = None
     kp_ = np.arange(1, a.kmax + 1, dtype=float) ** a.long_pow; kp_ /= kp_.sum()                       # horizons LONGS tirés plus souvent (plus gros déplacements = signal plus fort)
     for it in range(1, a.steps + 1):
         S.wkw["obj_scale"] = 1.0 if rng.random() < 0.5 else sc
@@ -327,6 +331,15 @@ def main():
                     y_ = Zs[:, :, t + j + 1]; mu_ = y_.mean(0, keepdim=True); lg = torch.einsum("bsd,csd->sbc", F.normalize(x - mu_, dim=-1), F.normalize(y_ - mu_, dim=-1)) / 0.1
                     loss = loss + a.sens_nce * F.cross_entropy(lg.reshape(-1, lg.size(-1)), torch.arange(lg.size(-1), device=dev).repeat(3)) / k
             if a.audio: loss = loss + a.aud_w * sum(F.smooth_l1_loss(x, Za[:, t + j + 1], beta=0.1) + F.smooth_l1_loss(y, Za[:, t + j + 1], beta=0.1) for j, (x, y) in enumerate(zip(AF, AB))) / k
+            if a.scn_nce > 0:                             # CONTRASTE DE SCÈNE : candidats = les T vraies images de sa séquence, dé-datées puis remises à la date du pas imaginé
+                ckd = m.clock.detach(); Dz = (Z - ckd[None]).float(); B_ = len(Z); sc_ = []
+                for j, q in enumerate(pl):
+                    tj = t + j + 1; cand = Dz + ckd[tj].float(); wn = (m.last_lw[:, j] if a.self_hand else torch.ones(B_, npf, device=dev)).float(); wn = wn / wn.sum(1, keepdim=True)
+                    di = (((q.float()[:, None] - cand) ** 2).sum(-1) * wn[:, None]).sum(-1)                              # (B, T) écart de la scène imaginée à chaque candidat (le coût du planificateur)
+                    with torch.no_grad(): dr = (((Z[:, tj].float()[:, None] - cand) ** 2).sum(-1) * wn[:, None]).sum(-1); tau = a.scn_tau * dr.sum() / (B_ * (T - 1)) + 1e-6
+                    loss = loss + a.scn_nce * F.kl_div(F.log_softmax(-di / tau, -1), F.softmax(-dr / tau, -1), reduction="batchmean") / k
+                    with torch.no_grad(): mvd = dr[:, t] > 2 * tau; sc_.append((float((di.argmin(1) == tj).float().mean()), float((di[:, tj] < di[:, t])[mvd].float().mean()) if mvd.any() else np.nan, float(tau)))
+                sc_ = np.nanmean(np.array(sc_), 0); msc = sc_ if msc is None else np.where(np.isnan(sc_), msc, 0.98 * msc + 0.02 * sc_)
         else:
             pr, f, o = m(Z[:, t], cd, t, k, zero_flow=it <= a.warm); loss = F.smooth_l1_loss(pr, Z[:, t + k], beta=0.1) + a.still_w * f.abs().mean() + a.thing_w * o.mean()   # + légers a priori
         opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0); opt.step(); sch.step()
@@ -335,7 +348,8 @@ def main():
             cur = np.array([F.smooth_l1_loss(pr, Z[:, t + k], beta=0.1).item(), ls.item(), lc.item(), float(f.norm(dim=-1).mean()) * P_, float(f.norm(dim=-1).amax(1).mean()) * P_, float(o.mean())])
         ma = cur if ma is None else 0.98 * ma + 0.02 * cur
         if it % 250 == 0:
-            log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s")
+            log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s"
+                + (f" || CONTRASTE de scène : la vraie image du pas est la plus proche de l'imaginé {msc[0]:.0%} (hasard {1 / T:.0%}) | quand la scène a vraiment changé, imaginé plus près du vrai que de « rien n'a bougé » {msc[1]:.0%} | température {msc[2]:.3f}" if msc is not None else ""))
         if it % a.eval_every == 0 or it == a.steps:
             exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand), it=it, base=a.ckpt), a.out)
     log(f"total {time.time() - t_:.0f}s")
