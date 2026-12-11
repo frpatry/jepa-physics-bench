@@ -254,6 +254,8 @@ def main():
     p.add_argument("--task", type=str, default="objet", choices=["pusht", "objet", "main", "main_loin", "toucher", "bouger", "direction", "bol"], help="bol : pousser le BLOC dans le BOL (anneau gris visible autour de la cible) ; main / main_loin : SA MAIN sur un point (pièce vide, 0.15–0.35 / 0.35–0.6) ; toucher : toucher un objet immobile")
     p.add_argument("--where_diag", type=int, default=0, help="avec --rank_diag : OÙ SON IMAGINATION MET-ELLE LE T ? (11 déc. 2026) pour des plans qui poussent vraiment, la scène imaginée est comparée (dans ses latents) "
                    "à ce que son œil verrait avec le T à une part α de son vrai trajet (α = −1 … 1.5 ; 0 = pas bougé, 1 = là où il finit en vrai) ; contrôle = la vraie scène (doit donner 1) ; plans qui ne touchent pas : faux trajet de 4 px (doit donner 0)")
+    p.add_argument("--cell_diag", type=int, default=0, help="avec --rank_diag : D'OÙ VIENT SON COÛT, CASE PAR CASE ? (11 déc. 2026, sans entraînement) sur les 128 plans qui traversent l'endroit du T, son coût (écart imaginé ↔ but, par case) est découpé en cases de SA MAIN "
+                   "(départ, trajet, arrivée), cases du T (départ et vraie arrivée), cases du BUT seul, FOND ; on mesure quelle part des différences de coût entre plans vient de chaque sorte de case, et si chaque part classe les plans comme la couverture réelle ; même découpe pour la vraie scène (contrôle)")
     p.add_argument("--where_fig", type=str, default="", help="avec --where_diag : planche d'images (départ | vrai après le plan | la vraie scène qui ressemble le plus à l'imaginé | carte par case : vert = l'imaginé ressemble au vrai, rouge = à « pas bougé »)")
     p.add_argument("--obj_diag", type=int, default=0, help="1 = diag de l'objet dans l'imagination (2b) puis arrêt")
     p.add_argument("--obj_diag_fig", type=str, default="/content/obj_diag.png")
@@ -895,7 +897,7 @@ def main():
             zn, zg, za = goal_encode(m.enc, tok, tkg, tp, Kp_, nv, npf, T, fr)
             pr = m.goal(zn, zg, za, Kp_)[0, :Kp_].float() * 0.05      # commandes normalisées -> gestes bruts (cmd = geste / 0.05)
         return pr.clamp(-VMAX, VMAX)
-    PUSH_ = []; RANK_ = []; WHERE_ = []; WFIG_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
+    PUSH_ = []; RANK_ = []; WHERE_ = []; WFIG_ = []; CELL_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
                          ("main du but immobile", 2, 0.0, 0), ("main du but là où son bras imaginé la sent", 2, 1.0, 1), ("but sans main, cases à changer", 0, 1.0, 0))
     def real_cost(env, cand):
         out = []
@@ -1050,6 +1052,32 @@ def main():
                                     b_ = wp_[(wp_[:, 1] >= lo_) & (wp_[:, 1] < hi_)]
                                     if len(b_): print(f"      trajet réel {lo_}–{hi_} px ({len(b_)}) : {ln_(b_)}", flush=True)
                                 print(f"      plans qui NE TOUCHENT PAS ({len(wn_)}, faux trajet de 4 px) : α moyen {wn_[:, 3].mean():+.2f} | = 0 dans {float((wn_[:, 3] == 0).mean()):.0%} || contrôle vraie scène : = 0 dans {float((wn_[:, 4] == 0).mean()):.0%}", flush=True)
+                        if a.cell_diag and sl_.sum() >= 8:                    # D'OÙ VIENT SON COÛT, CASE PAR CASE ? (positions du monde = instruments)
+                            sv_ = (a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref); a.goal_hand, a.gh_mode, a.imag_ref = 2, 1, 0
+                            try:
+                                a._cells = None; a.real_wm = 0; cost(cp_); Ei_ = a._cells; a._cells = None; a.real_wm = 1; cost(cp_); Er_ = a._cells
+                            finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref = sv_
+                            if Ei_ is not None and Er_ is not None and len(Ei_) == len(cp_) == len(Er_):
+                                Ei_, Er_ = Ei_.float().cpu().numpy(), Er_.float().cpu().numpy(); cx_ = cxy.cpu().numpy(); cu_ = np.cumsum(cp_.cpu().numpy(), 1)
+                                pool_ = lambda P__, A__: shape_alpha(env.kind, env.sz, A__, P__[0], P__[1], env.xx, env.yy, H).reshape(nP, P_, nP, P_).max((1, 3)).reshape(-1) > 0.05
+                                box_ = lambda h__: np.abs(cx_ - h__[None]).max(-1) < 0.5 / nP + 0.85 * env.Rh
+                                t0_ = pool_(env.P, env.ang); gl_ = pool_(env.g, env.g_ang); CL_ = np.zeros((len(cp_), npf), np.int64)   # 0 fond, 1 main, 2 T, 3 but seul
+                                for k_ in range(len(cp_)):
+                                    hm_ = box_(env.Hp) | box_(EP_[k_][2]) | box_(np.clip(env.Hp + cu_[k_, -1], env.Rh, 1 - env.Rh))
+                                    for q_ in range(len(cu_[k_])): hm_ |= box_(np.clip(env.Hp + cu_[k_, q_], env.Rh, 1 - env.Rh))
+                                    tm_ = t0_ | pool_(EP_[k_][0], EP_[k_][1]); c_ = np.zeros(npf, np.int64); c_[gl_] = 3; c_[tm_] = 2; c_[hm_] = 1; CL_[k_] = c_
+                                row_ = []
+                                for E_ in (Ei_, Er_):
+                                    S_ = np.stack([(E_ * (CL_ == c_)).sum(1) / npf for c_ in range(4)], 1); tot_ = S_.sum(1); vv_ = float(tot_[sl_].var()) + 1e-12
+                                    row_ += [float(np.cov(S_[sl_, c_], tot_[sl_])[0, 1] * (sl_.sum() - 1) / sl_.sum() / vv_) for c_ in range(4)]                       # part des différences de coût entre plans (somme = 1)
+                                    row_ += [float(S_[sl_, c_].mean() / (tot_[sl_].mean() + 1e-12)) for c_ in range(4)]                                               # part du niveau du coût
+                                    row_ += [spearmanr(x_[sl_], dg_[sl_]).correlation for x_ in (tot_, S_[:, 1], S_[:, 2] + S_[:, 3], S_[:, 0], tot_ - S_[:, 1])]     # accord avec la couverture réelle : tout, main seule, T + but, fond, tout sauf la main
+                                row_ += [float((CL_[sl_] == c_).mean()) for c_ in range(4)]; CELL_.append(row_); ck_ = np.nanmean(np.array(CELL_, dtype=np.float64), 0)
+                                nm_ = ("fond", "sa main", "le T", "le but seul")
+                                print(f"   D'OÙ VIENT SON COÛT, CASE PAR CASE (cumul {len(CELL_)} situations, horizon {Hh}, plans qui poussent) — part des cases : " + ", ".join(f"{nm_[c_]} {ck_[26 + c_]:.0%}" for c_ in range(4)), flush=True)
+                                for o_, tx_ in ((0, "IMAGINÉ"), (13, "VRAIE SCÈNE (contrôle)")):
+                                    print(f"      {tx_} : part des DIFFÉRENCES de coût entre plans : " + ", ".join(f"{nm_[c_]} {ck_[o_ + c_]:+.0%}" for c_ in (1, 2, 3, 0)) + " | part du NIVEAU du coût : " + ", ".join(f"{nm_[c_]} {ck_[o_ + 4 + c_]:.0%}" for c_ in (1, 2, 3, 0))
+                                          + f" | accord avec la couverture réelle : coût entier {ck_[o_ + 8]:+.2f}, cases de sa main seules {ck_[o_ + 9]:+.2f}, cases du T et du but seules {ck_[o_ + 10]:+.2f}, fond seul {ck_[o_ + 11]:+.2f}, tout sauf sa main {ck_[o_ + 12]:+.2f}", flush=True)
                         if sl_.sum() >= 8 and float(np.linalg.norm(env.P - env.g)) * H <= 6.0:   # T à 6 px du but au plus (au-delà son coût est presque plat)
                             sv_ = (a.real_wm, a.goal_hand); a.real_wm, a.goal_hand = 1, 2
                             try:
