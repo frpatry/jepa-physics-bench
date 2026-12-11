@@ -254,6 +254,8 @@ def main():
     p.add_argument("--task", type=str, default="objet", choices=["pusht", "objet", "main", "main_loin", "toucher", "bouger", "direction", "bol"], help="bol : pousser le BLOC dans le BOL (anneau gris visible autour de la cible) ; main / main_loin : SA MAIN sur un point (pièce vide, 0.15–0.35 / 0.35–0.6) ; toucher : toucher un objet immobile")
     p.add_argument("--where_diag", type=int, default=0, help="avec --rank_diag : OÙ SON IMAGINATION MET-ELLE LE T ? (11 déc. 2026) pour des plans qui poussent vraiment, la scène imaginée est comparée (dans ses latents) "
                    "à ce que son œil verrait avec le T à une part α de son vrai trajet (α = −1 … 1.5 ; 0 = pas bougé, 1 = là où il finit en vrai) ; contrôle = la vraie scène (doit donner 1) ; plans qui ne touchent pas : faux trajet de 4 px (doit donner 0)")
+    p.add_argument("--far_diag", type=int, default=0, help="L'ŒIL RANGE-T-IL L'OBJET DANS SES CASES ? (11 déc. 2026, rien d'autre : ni épisodes) un petit lecteur (instrument, jeu libre à un objet) doit dire où est l'objet en ne voyant qu'UN QUART fixe de l'image (16 cases) ; "
+                   "on regarde son erreur quand l'objet est DANS ce quart et quand il en est LOIN (≥ 8 px) ; contrôle : le même lecteur sur les pixels bruts des mêmes cases (loin = il ne peut pas savoir)")
     p.add_argument("--cell_diag", type=int, default=0, help="avec --rank_diag : D'OÙ VIENT SON COÛT, CASE PAR CASE ? (11 déc. 2026, sans entraînement) sur les 128 plans qui traversent l'endroit du T, son coût (écart imaginé ↔ but, par case) est découpé en cases de SA MAIN "
                    "(départ, trajet, arrivée), cases du T (départ et vraie arrivée), cases du BUT seul, FOND ; on mesure quelle part des différences de coût entre plans vient de chaque sorte de case, et si chaque part classe les plans comme la couverture réelle ; même découpe pour la vraie scène (contrôle)")
     p.add_argument("--where_fig", type=str, default="", help="avec --where_diag : planche d'images (départ | vrai après le plan | la vraie scène qui ressemble le plus à l'imaginé | carte par case : vert = l'imaginé ressemble au vrai, rouge = à « pas bougé »)")
@@ -389,6 +391,30 @@ def main():
         pt = torch.cat([read(Z[ntr:].flatten(0, 1)[i:i + 512].to(dev)).cpu() for i in range(0, (n - ntr) * T, 512)])
     e = (pt - Y[ntr:].flatten(0, 1)).view(-1, 2, 2).norm(dim=-1) * 32
     print(f"1 LECTEUR sur vrais latents ({n} séq. à 1 objet) : objet {e[:, 0].mean():.2f} px, main {e[:, 1].mean():.2f} px  ({time.time() - t0:.0f}s)", flush=True)
+    if a.far_diag:                              # ---------- L'ŒIL RANGE-T-IL L'OBJET DANS SES CASES ?
+        Xp = b["X"]; assert Xp.shape[1:] == (T, H, H, 3), Xp.shape
+        PX = (Xp.view(n, T, nP, P_, nP, P_, 3).permute(0, 1, 2, 4, 3, 5, 6).reshape(n, T, npf, P_ * P_ * 3).float() / 255).half()
+        Yo = Y[..., :2]; yo_tr, yo_te = Yo[:ntr].flatten(0, 1), Yo[ntr:].flatten(0, 1); mu2, sd2 = yo_tr.mean(0), yo_tr.std(0) + 1e-6; hq = nP // 2; res = {}
+        for nm_, SRC in (("LATENTS de son œil", Z), ("PIXELS bruts (contrôle)", PX)):
+            for qy in (0, 1):
+                for qx in (0, 1):
+                    idx = torch.tensor([(qy * hq + r_) * nP + qx * hq + c_ for r_ in range(hq) for c_ in range(hq)])
+                    Str, Ste = SRC[:ntr].flatten(0, 1)[:, idx], SRC[ntr:].flatten(0, 1)[:, idx]; torch.manual_seed(0)
+                    rq = _PosReader(SRC.size(-1), len(idx), nout=2).to(dev); opt = torch.optim.AdamW(rq.parameters(), 3e-4, weight_decay=0.05); sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.read_steps)
+                    for _ in range(a.read_steps):
+                        bi = torch.randint(0, len(Str), (256,)); l = F.mse_loss(rq(Str[bi].to(dev).float()), ((yo_tr[bi] - mu2) / sd2).to(dev))
+                        opt.zero_grad(); l.backward(); opt.step(); sch.step()
+                    rq.eval()
+                    with torch.no_grad(): pq = torch.cat([rq(Ste[i:i + 512].to(dev).float()).cpu() for i in range(0, len(Ste), 512)]) * sd2 + mu2
+                    lo = torch.tensor([qx * 0.5, qy * 0.5]); dq = (torch.maximum(lo - yo_te, yo_te - (lo + 0.5)).clamp_min(0)).norm(dim=-1) * H     # distance de l'objet au quart vu (px ; 0 = dedans)
+                    er = (pq - yo_te).norm(dim=-1) * H; ch = (yo_te - mu2).norm(dim=-1) * H                                                        # erreur du lecteur ; erreur de « toujours dire le milieu »
+                    for kk, sel in (("dedans", dq == 0), ("à 0–8 px", (dq > 0) & (dq < 8)), ("LOIN (≥ 8 px)", dq >= 8)):
+                        res.setdefault((nm_, kk), []).append((float(er[sel].mean()), float(ch[sel].mean()), int(sel.sum())))
+                    print(f"   {nm_} | quart ({qx}, {qy}) : " + " | ".join(f"objet {kk} : erreur {res[(nm_, kk)][-1][0]:.1f} px (dire le milieu {res[(nm_, kk)][-1][1]:.1f}, n={res[(nm_, kk)][-1][2]})" for kk in ("dedans", "à 0–8 px", "LOIN (≥ 8 px)")) + f"  ({time.time() - t0:.0f}s)", flush=True)
+        print("L'ŒIL RANGE-T-IL L'OBJET DANS SES CASES ? lecteur qui ne voit qu'un quart de l'image (16 cases), moyenne des 4 quarts — erreur sur la position de l'objet (px) :", flush=True)
+        for nm_ in ("LATENTS de son œil", "PIXELS bruts (contrôle)"):
+            print(f"   {nm_} : " + " | ".join(f"objet {kk} du quart vu : {np.mean([r_[0] for r_ in res[(nm_, kk)]]):.1f} px (dire le milieu : {np.mean([r_[1] for r_ in res[(nm_, kk)]]):.1f})" for kk in ("dedans", "à 0–8 px", "LOIN (≥ 8 px)")), flush=True)
+        return
     # ---------- 1b SENS DU CORPS : lecteurs de la main dans le BRAS (proprioception) et du CONTACT dans le TOUCHER (instruments, latents de l'œil-cible)
     ia, ic = nv + 2 * T, nv + T                                          # premier indice du bras / du toucher
     rb = rt = None
