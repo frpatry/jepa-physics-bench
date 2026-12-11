@@ -766,7 +766,9 @@ def main():
                 for k_ in range(K_):
                     for i_ in range(T):
                         q_ = i_ + ov_
-                        if q_ > t: Xg_[k_, i_] = env.frame(env.g, np.clip(h0_ + cu_[k_, min(q_ - t, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.g_ang)
+                        if q_ > t and getattr(a, "_gh_end", None) is not None:   # (--where_diag) le T va PEU À PEU à sa place, comme dans la vraie suite (sinon il saute dès la 1re image et l'œil, qui voit toute la suite, ne reconnaît pas la vraie scène)
+                            f_ = min(q_ - t, n_) / n_; Xg_[k_, i_] = env.frame(env.P + f_ * (env.g - env.P), np.clip(h0_ + cu_[k_, min(q_ - t, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.ang + f_ * (env.g_ang - env.ang))
+                        elif q_ > t: Xg_[k_, i_] = env.frame(env.g, np.clip(h0_ + cu_[k_, min(q_ - t, cu_.shape[1]) - 1], env.Rh, 1 - env.Rh), env.g_ang)
                         elif ov_: Xg_[k_, i_] = EX[s0 + q_]
                 bg_ = {k_: x_.expand(K_, *x_.shape[1:]).clone() for k_, x_ in b1.items()}; bg_["X"] = torch.from_numpy((Xg_ * 255).round().astype(np.uint8))
                 vr_ = torch.from_numpy(np.where((fr <= min(t + hh, T - 1)) & (md == 0))[0]).to(dev)[None].expand(K_, -1)
