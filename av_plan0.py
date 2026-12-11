@@ -762,6 +762,7 @@ def main():
                     cm_ = cmd0.expand(K_, -1, -1).clone(); cm_[:, t + 1:] = 0; cm_[:, t + 1:t + 1 + Hh] = cand[:, :Hh] / 0.05
                     with torch.no_grad(): ae_ = arm_hand(K_, cm_, False)[:, 0].float().cpu().numpy()
                     cu_ = (ae_ - h0_)[:, None] * (np.arange(1, n_ + 1)[None, :, None] / n_)
+                if getattr(a, "_gh_end", None) is not None: cu_ = (a._gh_end - h0_)[:, None] * (np.arange(1, n_ + 1)[None, :, None] / n_)   # (--where_diag)
                 for k_ in range(K_):
                     for i_ in range(T):
                         q_ = i_ + ov_
@@ -1007,19 +1008,19 @@ def main():
                         for cc in cp_.cpu().numpy():
                             e2 = copy.deepcopy(env)
                             for ac in cc: e2.step(ac, render=False)
-                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(-e2.coverage()); EP_.append((e2.P.copy(), e2.ang))   # repère = couverture réelle après le plan (signe : petit = bon)
+                            mv_.append(float(np.linalg.norm(e2.P - env.P)) * H); dg_.append(-e2.coverage()); EP_.append((e2.P.copy(), e2.ang, e2.Hp.copy()))   # repère = couverture réelle après le plan (signe : petit = bon)
                         mv_, dg_ = np.array(mv_), np.array(dg_); sl_ = mv_ >= 1.5
                         if a.where_diag:                                        # (sans --judge) OÙ SON IMAGINATION MET-ELLE LE T ?
                             AL_ = np.array([-1.0, -0.5, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]); ks_ = list(rg_.permutation(np.where(sl_)[0])[:10]); kn_ = list(rg_.permutation(np.where(mv_[1:] < 0.2)[0] + 1)[:3])
                             sv_ = (a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g.copy(), env.g_ang); a.goal_hand, a.gh_mode, a.imag_ref = 2, 1, 0
                             try:
                                 for k_ in ks_ + kn_:
-                                    psh_ = k_ in ks_; P1_, A1_ = EP_[k_] if psh_ else (env.P + 4.0 / H * dr_[k_ - 1] / (np.linalg.norm(dr_[k_ - 1]) + 1e-9), env.ang); ci_, cr_ = [], []
+                                    psh_ = k_ in ks_; P1_, A1_ = EP_[k_][:2] if psh_ else (env.P + 4.0 / H * dr_[k_ - 1] / (np.linalg.norm(dr_[k_ - 1]) + 1e-9), env.ang); ci_, cr_ = [], []; a._gh_end = EP_[k_][2][None]   # la main des scènes comparées = là où elle finit VRAIMENT (bloquée par le T), pas là où le geste la commande
                                     for al_ in AL_:
                                         env.g = np.clip(env.P + al_ * (P1_ - env.P), env.rc, 1 - env.rc).astype(np.float32); env.g_ang = float(env.ang + al_ * (A1_ - env.ang))
                                         a.real_wm = 0; ci_.append(float(cost(cp_[k_:k_ + 1])[0])); a.real_wm = 1; cr_.append(float(cost(cp_[k_:k_ + 1])[0]))
                                     WHERE_.append((float(psh_), mv_[k_], abs(A1_ - env.ang) * 180 / math.pi, AL_[int(np.argmin(ci_))], AL_[int(np.argmin(cr_))]))
-                            finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g, env.g_ang = sv_
+                            finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g, env.g_ang = sv_; a._gh_end = None
                             W_ = np.array(WHERE_); wp_ = W_[W_[:, 0] > 0]; wn_ = W_[W_[:, 0] == 0]
                             if len(wp_) and len(wn_):
                                 ln_ = lambda x_: f"α moyen {x_[:, 3].mean():+.2f} | ≤ 0 (pas bougé ou à l'envers) {float((x_[:, 3] <= 0).mean()):.0%} | 0.25–0.5 {float(((x_[:, 3] > 0) & (x_[:, 3] < 0.75)).mean()):.0%} | ≥ 0.75 {float((x_[:, 3] >= 0.75).mean()):.0%}"
