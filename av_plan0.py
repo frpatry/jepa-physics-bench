@@ -254,6 +254,7 @@ def main():
     p.add_argument("--task", type=str, default="objet", choices=["pusht", "objet", "main", "main_loin", "toucher", "bouger", "direction", "bol"], help="bol : pousser le BLOC dans le BOL (anneau gris visible autour de la cible) ; main / main_loin : SA MAIN sur un point (pièce vide, 0.15–0.35 / 0.35–0.6) ; toucher : toucher un objet immobile")
     p.add_argument("--where_diag", type=int, default=0, help="avec --rank_diag : OÙ SON IMAGINATION MET-ELLE LE T ? (11 déc. 2026) pour des plans qui poussent vraiment, la scène imaginée est comparée (dans ses latents) "
                    "à ce que son œil verrait avec le T à une part α de son vrai trajet (α = −1 … 1.5 ; 0 = pas bougé, 1 = là où il finit en vrai) ; contrôle = la vraie scène (doit donner 1) ; plans qui ne touchent pas : faux trajet de 4 px (doit donner 0)")
+    p.add_argument("--where_fig", type=str, default="", help="avec --where_diag : planche d'images (départ | vrai après le plan | la vraie scène qui ressemble le plus à l'imaginé | carte par case : vert = l'imaginé ressemble au vrai, rouge = à « pas bougé »)")
     p.add_argument("--obj_diag", type=int, default=0, help="1 = diag de l'objet dans l'imagination (2b) puis arrêt")
     p.add_argument("--obj_diag_fig", type=str, default="/content/obj_diag.png")
     p.add_argument("--plan_hs", type=str, default="", help="balayage d'horizons pour le MPC, ex. 1,2,6 (même lecteur, un seul chargement)")
@@ -779,7 +780,7 @@ def main():
                 if a.imag_ref and om is not None and not a.real_wm and zi.dim() == 3: zi = zi.float() - imag_ref()   # imaginé ramené au « grain » du vu (l'écart de fond s'annule)
                 if jd3 is not None and not a.real_wm:
                     with torch.no_grad(): return jd3(zi, zga_[:, -npf:])   # JUGE QUI LIT L'IMAGINÉ (la vraie scène, elle, garde l'écart de l'œil)
-                e_ = ((zi.float() - zga_[:, -npf:].float()) ** 2).sum(-1)
+                e_ = ((zi.float() - zga_[:, -npf:].float()) ** 2).sum(-1); a._cells = e_
                 return e_.mean(-1) if a.gh_mode == 1 else e_[:, gmask].mean(-1)
             if judge is not None: return judge(zi, zg_all[t + hh][None].expand(len(zi), -1, -1))   # JUGE APPRIS : gestes qui séparent la scène imaginée du but
             e_ = ((zi.float() - zg_all[t + hh][None]) ** 2).sum(-1)
@@ -894,7 +895,7 @@ def main():
             zn, zg, za = goal_encode(m.enc, tok, tkg, tp, Kp_, nv, npf, T, fr)
             pr = m.goal(zn, zg, za, Kp_)[0, :Kp_].float() * 0.05      # commandes normalisées -> gestes bruts (cmd = geste / 0.05)
         return pr.clamp(-VMAX, VMAX)
-    PUSH_ = []; RANK_ = []; WHERE_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
+    PUSH_ = []; RANK_ = []; WHERE_ = []; WFIG_ = []; RANKV = (("main du but là où ses gestes l'emmènent (actuel)", 2, 1.0, 0), ("main du but aux 3/4 du trajet", 2, 0.75, 0), ("main du but à la moitié du trajet", 2, 0.5, 0), ("main du but au quart du trajet", 2, 0.25, 0),
                          ("main du but immobile", 2, 0.0, 0), ("main du but là où son bras imaginé la sent", 2, 1.0, 1), ("but sans main, cases à changer", 0, 1.0, 0))
     def real_cost(env, cand):
         out = []
@@ -1020,7 +1021,25 @@ def main():
                                     psh_ = k_ in ks_; P1_, A1_ = EP_[k_][:2] if psh_ else (env.P + 4.0 / H * dr_[k_ - 1] / (np.linalg.norm(dr_[k_ - 1]) + 1e-9), env.ang); ci_, cr_ = [], []; a._gh_end = EP_[k_][2][None]   # la main des scènes comparées = là où elle finit VRAIMENT (bloquée par le T), pas là où le geste la commande
                                     for al_ in AL_:
                                         env.g = np.clip(env.P + al_ * (P1_ - env.P), env.rc, 1 - env.rc).astype(np.float32); env.g_ang = float(env.ang + al_ * (A1_ - env.ang))
-                                        a.real_wm = 0; ci_.append(float(cost(cp_[k_:k_ + 1])[0])); a.real_wm = 1; cr_.append(float(cost(cp_[k_:k_ + 1])[0]))
+                                        a.real_wm = 0; ci_.append(float(cost(cp_[k_:k_ + 1])[0])); ce_ = a._cells[0].float().cpu().numpy()
+                                        if al_ == 0.0: c0_ = ce_
+                                        if al_ == 1.0: c1_ = ce_
+                                        a.real_wm = 1; cr_.append(float(cost(cp_[k_:k_ + 1])[0]))
+                                    if a.where_fig and psh_ and k_ == ks_[0] and mv_[k_] >= 2.5 and len(WFIG_) < 14:   # une image par situation (trajet réel ≥ 2.5 px)
+                                        as_ = AL_[int(np.argmin(ci_))]; hp_ = EP_[k_][2]
+                                        WFIG_.append((env.frame(env.P, env.Hp), env.frame(P1_, hp_, A1_), env.frame(np.clip(env.P + as_ * (P1_ - env.P), env.rc, 1 - env.rc), hp_, env.ang + as_ * (A1_ - env.ang)), (c0_ - c1_).reshape(nP, nP), as_, mv_[k_]))
+                                        from PIL import Image, ImageDraw
+                                        Z_ = 5; S_ = Image.new("RGB", (4 * (H * Z_ + 6) + 6, len(WFIG_) * (H * Z_ + 20) + 22), (30, 30, 30)); dw_ = ImageDraw.Draw(S_)
+                                        for c_i, tx_ in enumerate(("depart", "VRAI apres %d gestes" % Hh, "vraie scene la + proche de l'IMAGINE", "vert: imagine = vrai / rouge: = pas bouge")): dw_.text((6 + c_i * (H * Z_ + 6), 4), tx_, fill=(255, 255, 255))
+                                        for r_i, (x0_, x1_, x2_, dm_, a_s, m_v) in enumerate(WFIG_):
+                                            y_ = 22 + r_i * (H * Z_ + 20); g_ = np.repeat((0.35 * x0_.mean(-1, keepdims=True)), 3, -1); mx_ = float(np.abs(dm_).max()) + 1e-9
+                                            for cy_ in range(nP):
+                                                for cx_ in range(nP):
+                                                    w_ = abs(dm_[cy_, cx_]) / mx_
+                                                    if w_ > 0.08: g_[cy_ * P_:(cy_ + 1) * P_, cx_ * P_:(cx_ + 1) * P_] = (1 - w_) * g_[cy_ * P_:(cy_ + 1) * P_, cx_ * P_:(cx_ + 1) * P_] + w_ * np.array([0.1, 1.0, 0.1] if dm_[cy_, cx_] > 0 else [1.0, 0.1, 0.1])
+                                            for c_i, im_ in enumerate((x0_, x1_, x2_, g_)): S_.paste(Image.fromarray((np.clip(im_, 0, 1) * 255).astype(np.uint8)).resize((H * Z_, H * Z_), Image.NEAREST), (6 + c_i * (H * Z_ + 6), y_))
+                                            dw_.text((6, y_ + H * Z_ + 3), "trajet reel %.1f px | l'imagine ressemble a : T a %.0f %% de son vrai trajet" % (m_v, 100 * a_s), fill=(255, 255, 0))
+                                        S_.save(a.where_fig)
                                     WHERE_.append((float(psh_), mv_[k_], abs(A1_ - env.ang) * 180 / math.pi, AL_[int(np.argmin(ci_))], AL_[int(np.argmin(cr_))]))
                             finally: a.real_wm, a.goal_hand, a.gh_mode, a.imag_ref, env.g, env.g_ang = sv_; a._gh_end = None
                             W_ = np.array(WHERE_); wp_ = W_[W_[:, 0] > 0]; wn_ = W_[W_[:, 0] == 0]
