@@ -59,7 +59,7 @@ def main():
             w0 = gen_world0(250, "0e", T, H, seed=888_000 + c0, nobj=(1, 1), **{**we, "obj_scale": a.task_scale if c0 % 2 else float(wkw.get("obj_scale", 1.0))}); b = to_torch(to_np([w0]))
             for i in range(0, 250, 125):
                 Z, S = enc([{k_: x[i:i + 125] for k_, x in b.items()}]); Xs.append(m.read(Z, S).cpu()); Ys.append(torch.from_numpy(w0["POS"][i:i + 125, T - n:, 0].mean(1) * H).float())
-    f_obj = mlp_fit(torch.cat(Xs), torch.cat(Ys), dev); log(f"   lecteur fin (instrument) prêt | {time.time() - t_:.0f}s")
+    f_obj = mlp_fit(torch.cat(Xs), torch.cat(Ys), dev); torch.set_grad_enabled(False); log(f"   lecteur fin (instrument) prêt | {time.time() - t_:.0f}s")
 
     def goal_batch(env, hand):                   # image-but figée : l'objet au but, la main en `hand` ; sens muets
         b = env.batch(env.t - T + 1); g = (env.frame(env.g, hand, env.g_ang) * 255).round().astype(np.uint8)
