@@ -59,7 +59,7 @@ def main():
     ins = [0, 3, 4, nI - 1]; X = lambda S_, sel: torch.cat([S_[sel, i] for i in ins]); Yo = lambda sel: torch.cat([PO[sel, i] for i in ins]); XC = lambda sel: torch.cat([CE[sel, cidx[i]].float() for i in ins])
     er = lambda f_, Xq, Y: float((f_(Xq) - Y).norm(dim=-1).mean())
     f_lin = ridge(SA[tr].flatten(0, 1), PO[tr].flatten(0, 1)); f_mlp = mlp_fit(SA[tr].flatten(0, 1), PO[tr].flatten(0, 1), dev); f_eye = mlp_fit(SE[tr].flatten(0, 1), PO[tr].flatten(0, 1), dev)
-    c_mlp = mlp_fit(XC(tr), Yo(tr), dev, steps=3000)
+    c_mlp = mlp_fit(XC(tr), Yo(tr), dev, steps=3000); f_hand = mlp_fit(SA[tr].flatten(0, 1), HA[tr].flatten(0, 1), dev)
     log("\n=== A  SAIT-IL OÙ EST L'OBJET ? (erreur en px, scènes jamais vues par les lecteurs)")
     log(f"   VRAI résumé : lecteur linéaire {er(f_lin, X(SA, te), Yo(te)):.2f} px | lecteur fin {er(f_mlp, X(SA, te), Yo(te)):.2f} px | lecteur fin, résumé yeux seuls {er(f_eye, X(SE, te), Yo(te)):.2f} px"
         f" || PLAFOND = lecteur fin sur les 64 cases de son œil {er(c_mlp, XC(te), Yo(te)):.2f} px | dire le milieu {float((Yo(te) - Yo(tr).mean(0)).norm(dim=-1).mean()):.2f} px")
@@ -88,6 +88,18 @@ def main():
                 with torch.enable_grad(): fb = mlp_fit(Xf[tr], mv[tr], dev, cls=True); fd = mlp_fit(Xf[tr & pu], dv[tr & pu], dev)
                 au = auc(fb(Xf[te])[:, 0].numpy(), mv[te, 0].numpy().astype(bool)); de = fd(Xf[te & pu]); r = dv[te & pu]; rn = r.norm(dim=-1)
                 log(f"   {nm:>32s} | « l'objet va bouger » AUC {au:.2f} | direction du déplacement (objets poussés, n={int((te & pu).sum())}) cos {float(F.cosine_similarity(de, r, dim=-1).mean()):+.2f}, ampleur {float(((de * r).sum(-1) / rn).mean() / rn.mean()):4.0%}, erreur {float((de - r).norm(dim=-1).mean()):.2f} px (dire zéro {float(rn.mean()):.2f})")
+            log("   C  LECTEUR FIN appris sur les VRAIS résumés, posé sur l'IMAGINÉ : déplacement de l'objet (arrivée − départ) et de la main")
+            hv = HA[:, i0 + k] - HA[:, i0]
+            def rd2(f_, E, real, sel, px=False):
+                de = f_(E[sel]) - f_(S0[sel]); r = real[sel]; rn = r.norm(dim=-1).clamp_min(1e-6)
+                return f"{float(de.norm(dim=-1).mean()):.2f} px" if px else f"{float(((de * r).sum(-1) / rn).mean() / rn.mean()):4.0%} (cos {float(F.cosine_similarity(de, r, dim=-1).mean()):+.2f})"
+            row = lambda nm, f_, real, sel, px=False: log(f"   {nm:>22s} | n={int(sel.sum()):4d} | vrai {float(real[sel].norm(dim=-1).mean()):5.2f} px | VRAI résumé {rd2(f_, tru, real, sel, px)} | IMAGINÉ {rd2(f_, own, real, sel, px)} | EN SENTANT {rd2(f_, liv, real, sel, px)} | gestes d'un autre {rd2(f_, oth, real, sel, px)}")
+            row("main", f_hand, hv, te & (hv.norm(dim=-1) >= 1.0))
+            for lo, hi, nm in ((0.0, 0.5, "objet immobile"), (0.5, 2.0, "objet 0.5–2 px"), (2.0, 4.0, "objet 2–4 px"), (4.0, 8.0, "objet 4–8 px"), (8.0, 99.0, "objet > 8 px")):
+                sel = te & (dn >= lo) & (dn < hi)
+                if int(sel.sum()) >= 10: row(nm, f_mlp, dv, sel, px=(lo == 0.0))
+            sel = te & pu & (hv.norm(dim=-1) < 3.0)
+            if int(sel.sum()) >= 10: row("objet ≥ 2 px, main < 3 px", f_mlp, dv, sel)
             g = lambda Q: F.normalize(mc.g(Q), dim=-1); so, sx = (g(own) * g(tru)).sum(-1), (g(oth) * g(tru)).sum(-1); eo, ex = (own - tru).abs().mean(-1), (oth - tru).abs().mean(-1); hm = (HA[:, i0 + k] - HA[:, i0]).norm(dim=-1)
             for nm, sel in (("toutes les scènes", te), ("objet poussé ≥ 2 px", te & pu), ("objet poussé ≥ 2 px, main peu déplacée (< 3 px)", te & pu & (hm < 3.0)), ("objet immobile", te & (dn < 0.5))):
                 if int(sel.sum()) < 10: continue
