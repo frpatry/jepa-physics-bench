@@ -3,7 +3,9 @@ PLANIFIER DANS LE RÉSUMÉ — TEST AVANT DE JOUER (12 déc. 2026, plan du user)
 Pour chaque scène (physique de Push0, 15 gestes de mise en route), on tire des plans, on les JOUE POUR DE VRAI sur des copies du monde (instrument)
 et on regarde si le résumé IMAGINÉ les classe comme la réalité. Quatre façons de planifier (demandées par le user) :
   1  pas à pas                       : 1 geste (16 directions × 2 amplitudes + ne rien faire)
-  2  pas à pas, poussées minimales   : 1 petit geste (16 directions, 0.02 = 0.6 px)
+  2  pas à pas, POUSSÉE MINIMALE     : un « pas » = une poussée courte (16 directions × 2, 4 ou 6 gestes × 2 forces) ; on ne garde que celles qui déplacent
+     l'objet EN IMAGINATION d'au moins 2 px (au-dessus du flou), minimum qui baisse près du but : min(2 px, moitié de la distance au but), plancher 0.5 px
+     (déplacement et distance lus par l'INSTRUMENT ; pour jouer il faudra une lecture latente)
   3  long terme + moyenne            : plans de 8 et 12 gestes ; coût à la fin / moyenné sur les pas du plan / départ moyenné sur 8 lectures floues
   4  très long terme                 : 24 gestes d'un coup, 10 plans, puis la MOYENNE des plans pondérée par leur note imaginée
 Coûts : (a) écart direct résumé imaginé ↔ résumé du but (image-but lue yeux seuls, la main dessinée là où le plan l'amène : --goal_hand 2) ;
@@ -76,6 +78,7 @@ def main():
         im = roll(r0.expand(K, -1), cand); gpx = torch.from_numpy(env.g * H).float(); dist = lambda r: (r - rg).abs().mean(-1).cpu().numpy(); pos = lambda r: (f_obj(r.cpu()) - gpx).norm(dim=-1).numpy()
         out = {"imaginé → but (résumé)": dist(im[:, -1]), "imaginé → but, moyenne sur les pas": (im - rg[:, None]).abs().mean((1, 2)).cpu().numpy(), "INSTRUMENT position sur l'imaginé": pos(im[:, -1]),
                "PLAFOND vrai résumé → but": dist(rt), "PLAFOND instrument sur le vrai": pos(rt)}
+        p0 = f_obj(r0.cpu()); out["_disp"] = (f_obj(im[:, -1].cpu()) - p0).norm(dim=-1).numpy(); out["_dg"] = float((p0 - gpx).norm()); out["_mv"] = np.array([r[1]["mv"] for r in res])
         if R0 is not None:                       # départ moyenné sur plusieurs lectures floues (idée user : plusieurs flous -> précis)
             imR = torch.stack([roll(r_.expand(K, -1), cand)[:, -1] for r_ in R0]).mean(0); out["imaginé (moyenne de 8 départs flous) → but"] = dist(imR); out["INSTRUMENT sur l'imaginé moyenné"] = pos(imR)
         return out, tru, res
@@ -83,9 +86,15 @@ def main():
     def plans(rng, K, Hh, seg=4, sd=0.06):       # plans par morceaux de `seg` gestes (+ ne rien faire)
         s_ = np.clip(rng.normal(0, sd, (K, -(-Hh // seg), 2)), -VMAX, VMAX); c = np.repeat(s_, seg, 1)[:, :Hh].astype(np.float32); c[0] = 0; return c
 
+    def macro():                                 # poussées courtes : direction × durée (2, 4, 6 gestes puis la main s'arrête) × force
+        c = [np.zeros((6, 2), np.float32)]
+        for amp in (VMAX, 0.5 * VMAX):
+            for L_ in (2, 4, 6):
+                for u in ring: x = np.zeros((6, 2), np.float32); x[:L_] = amp * u; c.append(x)
+        return np.stack(c)
     ang = np.arange(16) * 2 * np.pi / 16; ring = np.stack([np.cos(ang), np.sin(ang)], -1).astype(np.float32)
     MODES = [("1 pas à pas (1 geste)", lambda rng: np.concatenate([np.zeros((1, 1, 2), np.float32), (VMAX * ring)[:, None], (0.5 * VMAX * ring)[:, None]]), False),
-             ("2 pas à pas, poussées minimales (1 geste de 0.6 px)", lambda rng: np.concatenate([np.zeros((1, 1, 2), np.float32), (0.02 * ring)[:, None]]), False),
+             ("2 pas à pas, poussée minimale (poussées de 2 à 6 gestes, gardées si l'objet bouge assez en imagination)", lambda rng: macro(), "filtre"),
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
@@ -94,13 +103,20 @@ def main():
         for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
         Z0, S0 = enc([env.batch(0)]); r0 = m.read(Z0, S0); m.train(); R0 = [m.read(Z0, S0) for _ in range(8)]; m.eval(); d0 = env.dist() * H
         for nm, gen, long_ in MODES:
-            cand = gen(rng); out, tru, res = score(env, cand, r0, R0 if long_ else None); A = ACC[nm]
+            cand = gen(rng); out, tru, res = score(env, cand, r0, R0 if long_ is True else None); A = ACC[nm]; disp, dg, mv = out.pop("_disp"), out.pop("_dg"), out.pop("_mv"); keep = np.ones(len(cand), bool)
+            if long_ == "filtre":
+                thr = float(np.clip(0.5 * dg, 0.5, 2.0)); keep = disp >= thr; real = mv >= thr
+                A.setdefault("gardés", []).append(keep.mean()); A.setdefault("vrais", []).append(real.mean())
+                if keep.any(): A.setdefault("précision", []).append(real[keep].mean())
+                if real.any(): A.setdefault("rappel", []).append(keep[real].mean())
+                if keep.sum() < 2: A.setdefault("aucun", []).append(1); continue
+            ix = np.where(keep)[0]
             A.setdefault("touch", []).append(np.mean([r[1]["touch"] for r in res])); A.setdefault("gain_moy", []).append(d0 - tru.mean()); A.setdefault("gain_max", []).append(d0 - tru.min()); A.setdefault("var", []).append(tru.std())
             for cn, c in out.items():
-                k_ = int(np.argmin(c)); A.setdefault(cn, {"rho": [], "gain": [], "touch": []}); A[cn]["gain"].append(d0 - tru[k_]); A[cn]["touch"].append(res[k_][1]["touch"])
-                if tru.std() > 0.05: A[cn]["rho"].append(spearmanr(c, tru)[0])
+                k_ = int(ix[np.argmin(c[ix])]); A.setdefault(cn, {"rho": [], "gain": [], "touch": []}); A[cn]["gain"].append(d0 - tru[k_]); A[cn]["touch"].append(res[k_][1]["touch"])
+                if len(ix) >= 4 and tru[ix].std() > 0.05: A[cn]["rho"].append(spearmanr(c[ix], tru[ix])[0])
         for _ in range(4):                       # MODE 4 du user : 10 plans de 24 gestes, puis la MOYENNE pondérée par la note imaginée
-            cand = plans(rng, 10, 24); cand[0] = np.clip(rng.normal(0, 0.06, (6, 2)), -VMAX, VMAX).repeat(4, 0); out, tru, res = score(env, cand, r0, R0)
+            cand = plans(rng, 10, 24); cand[0] = np.clip(rng.normal(0, 0.06, (6, 2)), -VMAX, VMAX).repeat(4, 0); out, tru, res = score(env, cand, r0, R0); [out.pop(k_) for k_ in ("_disp", "_dg", "_mv")]
             for cn in ("imaginé → but (résumé)", "imaginé (moyenne de 8 départs flous) → but", "INSTRUMENT position sur l'imaginé", "PLAFOND vrai résumé → but"):
                 c = out[cn]; w = np.exp(-(c - c.min()) / (c.std() + 1e-9) * 2); w /= w.sum(); pw = (w[:, None, None] * cand).sum(0); top = cand[np.argsort(c)[:3]].mean(0)
                 AVG.append((cn, d0 - tru.mean(), d0 - tru[int(np.argmin(c))], d0 - play(env, pw)[1]["d"], d0 - play(env, top)[1]["d"], d0 - play(env, cand.mean(0))[1]["d"], d0 - tru.min()))
@@ -108,6 +124,7 @@ def main():
     log("\n=== CLASSE-T-IL LES PLANS COMME LA RÉALITÉ ? (accord = corrélation de rang entre sa note et la vraie distance objet–but à la fin du plan, +1 = parfait, 0 = hasard ; gain = px gagnés vers le but par le plan qu'il CHOISIT)")
     for nm, _, _ in MODES:
         A = ACC[nm]; log(f"--- {nm} | plans qui touchent l'objet {np.mean(A['touch']):.0%} | les plans diffèrent en vrai de {np.mean(A['var']):.2f} px (écart-type) | gain d'un plan au hasard {np.mean(A['gain_moy']):+.2f} px | meilleur plan possible {np.mean(A['gain_max']):+.2f} px")
+        if "gardés" in A: log(f"   FILTRE « l'objet bouge assez en imagination » : poussées gardées {np.mean(A['gardés']):.0%} (en vrai {np.mean(A['vrais']):.0%} bougent assez) | parmi les gardées, bougent vraiment assez {np.mean(A.get('précision', [0])):.0%} | parmi celles qui bougent vraiment, gardées {np.mean(A.get('rappel', [0])):.0%} | scènes sans poussée gardée {len(A.get('aucun', []))}/{a.n_ep}")
         for cn, r in A.items():
             if isinstance(r, dict): log(f"   {cn:>46s} | accord {np.mean(r['rho']) if r['rho'] else float('nan'):+.2f} (sur {len(r['rho'])} scènes) | plan choisi : gain {np.mean(r['gain']):+.2f} px, touche l'objet {np.mean(r['touch']):.0%}, rapproche l'objet (> 0.5 px) {np.mean(np.array(r['gain']) > 0.5):.0%}")
     log("\n=== MODE 4 DU USER : 10 plans de 24 gestes, puis une MOYENNE (gain en px vers le but, moyenne sur les scènes × 4 tirages)")
