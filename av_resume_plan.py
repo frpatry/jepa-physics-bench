@@ -27,7 +27,7 @@ from av_plan0 import Push0, VMAX
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=40)
-    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--check", type=int, default=0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T; av_plan0.T = T
@@ -61,8 +61,8 @@ def main():
                 Z, S = enc([{k_: x[i:i + 125] for k_, x in b.items()}]); Xs.append(m.read(Z, S).cpu()); Ys.append(torch.from_numpy(w0["POS"][i:i + 125, T - n:, 0].mean(1) * H).float())
     f_obj = mlp_fit(torch.cat(Xs), torch.cat(Ys), dev); torch.set_grad_enabled(False); log(f"   lecteur fin (instrument) prêt | {time.time() - t_:.0f}s")
 
-    def goal_batch(env, hand):                   # image-but figée : l'objet au but, la main en `hand` ; sens muets
-        b = env.batch(env.t - T + 1); g = (env.frame(env.g, hand, env.g_ang) * 255).round().astype(np.uint8)
+    def goal_batch(env, hand, P=None):           # image-but figée : l'objet au but (ou en P), la main en `hand` ; sens muets
+        b = env.batch(env.t - T + 1); g = (env.frame(env.g if P is None else P, hand, env.g_ang) * 255).round().astype(np.uint8)
         b["X"] = torch.from_numpy(np.repeat(g[None, None], T, 1)); b["A"] = torch.zeros_like(b["A"]); b["TOUCH"] = torch.zeros_like(b["TOUCH"]); b["CMD"] = torch.zeros_like(b["CMD"])
         b["PROP"] = torch.from_numpy(np.repeat(np.concatenate([hand, np.zeros(2, np.float32)])[None, None], T, 1).astype(np.float32)); return b
 
@@ -97,6 +97,7 @@ def main():
              ("2 pas à pas, poussée minimale (poussées de 2 à 6 gestes, gardées si l'objet bouge assez en imagination)", lambda rng: macro(), "filtre"),
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
+    if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_)
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
     for ep in range(a.n_ep):
         env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
@@ -130,6 +131,56 @@ def main():
     log("\n=== MODE 4 DU USER : 10 plans de 24 gestes, puis une MOYENNE (gain en px vers le but, moyenne sur les scènes × 4 tirages)")
     for cn in dict.fromkeys(x[0] for x in AVG):
         X = np.array([x[1:] for x in AVG if x[0] == cn]); log(f"   {cn:>46s} | un plan au hasard {X[:, 0].mean():+.2f} | le mieux noté {X[:, 1].mean():+.2f} | MOYENNE pondérée par la note {X[:, 2].mean():+.2f} | moyenne des 3 mieux notés {X[:, 3].mean():+.2f} | moyenne simple des 10 {X[:, 4].mean():+.2f} | meilleur des 10 en vrai {X[:, 5].mean():+.2f}")
+    log(f"total {time.time() - t_:.0f}s")
+
+
+def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
+    """CONTRÔLE DES CHIFFRES (user : « quelque chose cloche ») : chaque maillon mesuré à part, dans les scènes mêmes du test.
+    A  l'instrument lit-il l'objet dans CES scènes (départ, arrivée vraie, image-but) ?   B  déplacement réel / lu sur le vrai / lu sur l'imaginé, par tranche
+    C  la note « résumé → but » baisse-t-elle quand l'objet approche VRAIMENT du but (objet posé à 100, 75, 50, 25, 0 % du chemin) ? et son bruit quand l'objet ne bouge pas
+    D  classement refait SEULEMENT parmi les plans qui déplacent l'objet (sans les ex æquo des plans qui ne touchent pas)"""
+    nrm = lambda x: np.linalg.norm(x, axis=-1); cos = lambda u, w: float(u @ w / (np.linalg.norm(u) * np.linalg.norm(w) + 1e-9))
+    E = {k: [] for k in ("départ", "arrivée vraie", "arrivée imaginée", "image-but", "plancher (dire le centre)", "plancher (dire la position de départ)", "main suivie")}
+    BK = {}; TPc, TPi, MONO = [], [], []; NOISE, SLOPE, LIVE = [], [], []; SUB = {}; FR = (1.0, 0.75, 0.5, 0.25, 0.0)
+    log(f"   CONTRÔLE : tâche {a.task}, taille des objets × {a.task_scale} (le bébé a vécu avec × {wkw.get('obj_scale', 1.0)}), {a.n_ep} scènes, plans de 12 gestes")
+    for ep in range(a.n_ep):
+        env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
+        for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
+        Z0, S0 = enc([env.batch(0)]); r0 = m.read(Z0, S0); p0r = f_obj(r0.cpu())[0].numpy(); P0, g = env.P * H, env.g * H; d0 = env.dist() * H
+        Zg, _ = enc([goal_batch(env, env.Hp)]); rg0 = m.read(Zg, None)
+        E["départ"].append(nrm(p0r - P0)); E["image-but"].append(nrm(f_obj(rg0.cpu())[0].numpy() - g)); E["plancher (dire le centre)"].append(nrm(P0 - H / 2))
+        cand = plans(rng, a.K, 12); K = len(cand); res = [play(env, c) for c in cand]; tru = np.array([r[1]["d"] for r in res])
+        Zt, St = enc([r[0].batch(r[0].t - T + 1) for r in res]); rt = m.read(Zt, St); im = roll(r0.expand(K, -1), cand)[:, -1]
+        Zg, _ = enc([goal_batch(env, r[1]["hand"]) for r in res]); rg = m.read(Zg, None)
+        pt, pi = f_obj(rt.cpu()).numpy(), f_obj(im.cpu()).numpy(); PT = np.stack([r[0].P for r in res]) * H; mv = nrm(PT - P0)
+        E["arrivée vraie"] += list(nrm(pt - PT)); E["arrivée imaginée"] += list(nrm(pi - PT)); E["plancher (dire la position de départ)"] += list(mv)
+        E["main suivie"] += [float(nrm(r[1]["hand"] - r[0].Hp)) * H for r in res]
+        for k in range(K):
+            bk = "objet pas touché (0 px)" if mv[k] < 0.05 else "0–2 px" if mv[k] < 2 else "2–4 px" if mv[k] < 4 else "plus de 4 px"
+            BK.setdefault(bk, []).append((mv[k], nrm(pt[k] - p0r), cos(pt[k] - p0r, PT[k] - P0), nrm(pi[k] - p0r), cos(pi[k] - p0r, PT[k] - P0)))
+        cT, cI = (rt - rg).abs().mean(-1).cpu().numpy(), (im - rg).abs().mean(-1).cpu().numpy(); gI, gT = nrm(pi - g), nrm(pt - g)
+        if (mv < 0.05).sum() >= 4: NOISE.append(cT[mv < 0.05].std())
+        ix = np.where(mv >= 0.5)[0]
+        if len(ix) >= 5 and tru[ix].std() > 0.3:
+            for cn, c in (("note résumé, imaginé", cI), ("note résumé, VRAI résumé d'arrivée", cT), ("instrument, imaginé", gI), ("instrument, VRAI résumé d'arrivée", gT)):
+                A = SUB.setdefault(cn, {"rho": [], "gain": [], "best": [], "moy": []}); A["rho"].append(spearmanr(c[ix], tru[ix])[0]); A["gain"].append(d0 - tru[ix][np.argmin(c[ix])]); A["best"].append(d0 - tru[ix].min()); A["moy"].append(d0 - tru[ix].mean())
+        Zf, _ = enc([goal_batch(env, env.Hp, P=env.g + f * (env.P - env.g)) for f in FR]); rf = m.read(Zf, None)       # objet POSÉ sur le chemin départ -> but, même main, même angle
+        c = (rf - rg0).abs().mean(-1).cpu().numpy(); TPc.append(c); TPi.append(nrm(f_obj(rf.cpu()).numpy() - g)); MONO.append(bool(np.all(np.diff(c) < 0)))
+        SLOPE.append((c[0] - c[1]) / (0.25 * d0 + 1e-9)); LIVE.append(float((r0 - rg0).abs().mean()))
+        if (ep + 1) % 10 == 0: log(f"   scène {ep + 1}/{a.n_ep} | {time.time() - t_:.0f}s")
+    log("\n=== A. L'INSTRUMENT (lecteur fin de la position de l'objet) DANS LES SCÈNES DU TEST : erreur moyenne en px")
+    for k, x in E.items(): log(f"   {k:>40s} : {np.mean(x):.2f} px (médiane {np.median(x):.2f})")
+    log("\n=== B. DÉPLACEMENT DE L'OBJET après 12 gestes : réel | lu sur le VRAI résumé d'arrivée (amplitude, direction) | lu sur l'IMAGINÉ (amplitude, direction)")
+    for bk in ("objet pas touché (0 px)", "0–2 px", "2–4 px", "plus de 4 px"):
+        if bk in BK: X = np.array(BK[bk]); log(f"   {bk:>24s} ({len(X):4d} plans) : réel {X[:, 0].mean():.2f} px | vrai résumé {X[:, 1].mean():.2f} px, direction {X[:, 2].mean():+.2f} | imaginé {X[:, 3].mean():.2f} px, direction {X[:, 4].mean():+.2f}")
+    TPc, TPi = np.array(TPc), np.array(TPi)
+    log("\n=== C. LA NOTE « résumé → but » quand l'objet est POSÉ de plus en plus près du but (même main) : chemin restant 100 % / 75 % / 50 % / 25 % / 0 %")
+    log(f"   note (écart de résumé) : {' / '.join(f'{x:.4f}' for x in TPc.mean(0))} | baisse à chaque cran dans {np.mean(MONO):.0%} des scènes")
+    log(f"   instrument (px lus jusqu'au but) : {' / '.join(f'{x:.2f}' for x in TPi.mean(0))}")
+    log(f"   pente de la note : {np.mean(SLOPE):.5f} par px | BRUIT de la note entre plans où l'objet n'a PAS bougé (écart-type) : {np.mean(NOISE):.5f} -> il faut déplacer l'objet de {np.mean(NOISE) / max(np.mean(SLOPE), 1e-9):.1f} px pour sortir du bruit")
+    log(f"   note du résumé VÉCU de départ (avec ses sens) : {np.mean(LIVE):.4f} | note de la même scène en image figée, yeux seuls : {TPc[:, 0].mean():.4f}")
+    log("\n=== D. CLASSEMENT REFAIT SEULEMENT PARMI LES PLANS QUI DÉPLACENT L'OBJET (≥ 0.5 px), 12 gestes")
+    for cn, A in SUB.items(): log(f"   {cn:>36s} | accord {np.mean(A['rho']):+.2f} (sur {len(A['rho'])} scènes) | plan choisi : gain {np.mean(A['gain']):+.2f} px (au hasard {np.mean(A['moy']):+.2f}, meilleur possible {np.mean(A['best']):+.2f})")
     log(f"total {time.time() - t_:.0f}s")
 
 
