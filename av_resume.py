@@ -151,7 +151,7 @@ def main():
         cand = F.normalize(m.g(SA), dim=-1); lc = lr_ = ls = 0.0; acc = 0.0; y = torch.full((B,), 0, device=dev, dtype=torch.long)      # a : candidats = les moments de SA scène seulement
         for j in range(k):
             for q in ([pre[j], post[j]] if live else [pre[j]]):
-                lg = torch.einsum("bd,btd->bt", F.normalize(m.g(q), dim=-1), cand) / a.tau; y.fill_(i0 + j + 1); w_ = (0.5 if live else 1.0) / k
+                lg = torch.einsum("bd,btd->bt", F.normalize(m.g(q), dim=-1), cand) / a.tau; y = torch.full((B,), i0 + j + 1, device=dev, dtype=torch.long); w_ = (0.5 if live else 1.0) / k
                 lc = lc + w_ * F.cross_entropy(lg, y); lr_ = lr_ + w_ * F.smooth_l1_loss(q, SA[:, i0 + j + 1].detach(), beta=0.1)
             acc += float((lg.argmax(1) == y).float().mean()) / k
             sp = m.sh(pre[j]).view(B, 3, d); st_ = As[:, i0 + j + 1]; ls = ls + F.smooth_l1_loss(sp, st_, beta=0.1) / k                 # b : ses sens annoncés
