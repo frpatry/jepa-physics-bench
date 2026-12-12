@@ -21,6 +21,7 @@ Le détail daté de chaque mesure est dans le journal de mémoire (`cl-colab-cre
 - **Œil local (bebe5loc, 12 déc.)** : l'objet habite enfin ses cases, perception égale ou meilleure que bebe4, et un objet qui bouge change ses cases **×2,2** le bruit (bebe4 : +14 % seulement).
 
 ### L'imagination
+- **Résumé de scène (12 déc.) : ce qui tient** — une tête sur l'œil local gelé suit SA main (1,9 px, mieux que la moyenne des cases 3,2 px), écoute ses gestes (gestes d'un autre : 4–18 %), et ses sens imaginés annoncent le contact à venir (0,80–0,87). En jouant EN SENTANT (ses vrais sens à chaque pas) il suit mieux sa main qu'en imaginant (73–80 % contre 57–61 %).
 - **Imagination pas à pas par objet** (idée de l'user, nov.) : la première à déplacer un objet poussé dans la bonne direction (+0,8 à +0,96), à 50–70 % de l'ampleur au mieux.
 - **Le module SAIT la poussée** (6–7 déc.) : sa proposition brute vaut ~0,9 à 1 fois le vrai déplacement ; c'est le « frein chose » qui la divise par 4. Avec une sonde « bouge » × sa proposition : 111 % d'ampleur et objet immobile à 0,04 px. Ce qu'il sait suffit ; c'est la forme du module qui gâche.
 - **La perte paie le vrai déplacement, mais faiblement** (9 déc.) : −15 à −25 % d'erreur sur ~1 % des cases. L'objet qui bouge = 0,74 % des cases, 1 % de la perte ; 98 % du gradient vient de la main.
@@ -50,6 +51,9 @@ Le détail daté de chaque mesure est dans le journal de mémoire (`cl-colab-cre
 | Contraste de scène sur le module par case (pilote 11 déc.) | apprend sa tâche (8 → 51 %), ne passe pas à Push-T |
 | Œil local : son imagination telle quelle (12 déc.) | 2 % de l'ampleur au pas 75 000 |
 | Œil local : module seul sur l'œil gelé 70k, meilleure recette de déc. (`oiloc70_g0`, 3000 pas, 12 déc.) | objet poussé 0,38 px pour 5,2 (cos +0,14), pire que recopier + horloge (0,091 / 0,086) ; rien dès le pas 500 alors que bebe4 donnait 85 % |
+| Résumé de scène v1 (`av_resume.py`, 12 déc. ; un vecteur, contraste entre toutes les images du lot) | désigne la bonne image à 98–100 % par l'HORLOGE et l'identité de la scène ; objet lu de pire en pire (3,8 → 4,7 px), gestes ignorés |
+| Résumé de scène v2 (horloge retirée, contraste dans SA scène, sens annoncés, yeux seuls, imaginer / jouer en sentant) | main acquise (1,9 px, imaginée 60–80 %, écoute ses gestes), contact à venir annoncé 0,80–0,87, MAIS objet perdu (5,5 → 5,8 px, moyenne des cases 3,6 px) ; un reste d'horloge propre à la scène revient (87 % même avec les gestes d'un autre) |
+| Résumé de scène v3 (+ redire les latents de chaque case, 4 regards sur moitiés de cases) | objet 4,7 → 4,4 px au pas 2000 (toujours > 3,6 px), déplacement de l'objet ni lu (≈ 20 %) ni imaginé (≈ 0) ; les 4 regards font les mêmes erreurs → la moyenne n'apporte rien (0,172 = 0,172) ; œil non local derrière partout |
 
 Mesures à ne plus reproposer : proximité main / objet comme cause de la dérive (faite le 7 déc.) ; « transport à la main » des latents (l'outil abîme les bords).
 
