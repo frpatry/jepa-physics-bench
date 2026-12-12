@@ -33,7 +33,7 @@ def main():
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T; av_plan0.T = T
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]
     rk = torch.load(a.res, map_location=dev, weights_only=False); rc = rk["cfg"]; n = max(int(rc["tavg"]), 1); nI = T - n + 1
-    m = Resume(d, npf, D=rc["D"], senses=rc["senses"], M=rc.get("M", 4)).to(dev); m.load_state_dict(rk["m"]); m.eval(); ckZ, ckS = rk["ckZ"].to(dev)[nI - 1], rk["ckS"].to(dev)[nI - 1]
+    m = Resume(d, npf, D=rc["D"], senses=rc["senses"], M=rc.get("M", 4), raw=rc.get("raw", 0)).to(dev); m.load_state_dict(rk["m"]); m.eval(); ckZ, ckS = rk["ckZ"].to(dev)[nI - 1], rk["ckS"].to(dev)[nI - 1]
     wkw = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ")}
     log(f"PLANIFIER DANS LE RÉSUMÉ, test avant de jouer : tâche {a.task}, {a.n_ep} scènes, tête au pas {rk['it']}, {a.K} plans par scène")
 
@@ -98,7 +98,8 @@ def main():
              ("2 pas à pas, poussée minimale (poussées de 2 à 6 gestes, gardées si l'objet bouge assez en imagination)", lambda rng: macro(), "filtre"),
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
-    if a.check == 2: return check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_)
+    def rawsens(b): tok, _ = to_tok0(b, st, v, P_, dev); return torch.cat([tok[:, nv:nv + T], tok[:, nv + T:nv + 2 * T, :8], tok[:, nv + 2 * T:nv + 3 * T, :4]], -1)
+    if a.check == 2: return check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_, rawsens)
     if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n)
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
     for ep in range(a.n_ep):
@@ -213,7 +214,7 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n):
     log(f"total {time.time() - t_:.0f}s")
 
 
-def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
+def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_, rawsens):
     """SECONDE MESURE INDÉPENDANTE (user sceptique) : dans le JEU LIBRE du bébé (pas les scènes de la tâche), avec le déroulé m.roll de l'entraînement.
     Départ = fenêtre 0, 12 gestes -> fenêtre 12. Trois cas : suite VUE + ses gestes (= entraînement) | suite VUE + gestes d'UN AUTRE film | suite FIGÉE + ses gestes.
     Mesure sans biais de bruit : PROJECTION du déplacement imaginé sur le vrai déplacement (part retrouvée, 100 % = parfait, 0 % = rien). Main ET objet."""
@@ -237,24 +238,25 @@ def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
     for c0 in range(a.n_chunk):
         b, bf, cmd, lab, ct = data(999_000 + c0); r0, rT, rF = summ(b, 0), summ(b, k), summ(bf, 0); perm = torch.roll(torch.arange(250), 7).to(dev)
         im = {"vue": m.roll(r0, cmd, 0, k, n)[0][-1], "autre": m.roll(r0, cmd[perm], 0, k, n)[0][-1], "figée": m.roll(rF, cmd, 0, k, n)[0][-1], "figée_autre": m.roll(rF, cmd[perm], 0, k, n)[0][-1]}
+        im["sent"] = m.roll(rF, cmd, 0, k, n, S=rawsens(b))[1][-1] if m.raw else im["figée"]                      # suite figée + ses gestes + RÉTROACTION : ses sens bruts de chaque pas
         for nm_, f, key in (("objet", f_obj, "POS"), ("main", f_hand, "HAND")):
             p0, pT = lab(key, 0), lab(key, k); q0, qF, qT = f(r0.cpu()), f(rF.cpu()), f(rT.cpu())
             R.append((nm_, (pT - p0).numpy(), (pT - p0)[perm.cpu()].numpy(), (qT - q0).numpy(), (f(im["vue"].cpu()) - q0).numpy(), (f(im["autre"].cpu()) - q0).numpy(), (f(im["figée"].cpu()) - qF).numpy(),
-                      (q0 - p0).norm(dim=-1).numpy(), (qF - p0).norm(dim=-1).numpy(), (qT - pT).norm(dim=-1).numpy(), (f(im["figée_autre"].cpu()) - qF).numpy()))
+                      (q0 - p0).norm(dim=-1).numpy(), (qF - p0).norm(dim=-1).numpy(), (qT - pT).norm(dim=-1).numpy(), (f(im["figée_autre"].cpu()) - qF).numpy(), (f(im["sent"].cpu()) - qF).numpy()))
         Sk, S0 = sens(b, k).cpu(), sens(bf, 0).cpu(); d_ = Sk.size(-1); SN.append((Sk, S0, m.sh(im["figée"]).view(-1, 3, d_).cpu(), m.sh(im["figée_autre"]).view(-1, 3, d_).cpu(), m.sh(im["vue"]).view(-1, 3, d_).cpu(), ct(0), ct(k)))
         log(f"   lot {c0 + 1}/{a.n_chunk} | {time.time() - t_:.0f}s")
     log(f"\n=== H. SECONDE MESURE, JEU LIBRE DU BÉBÉ ({250 * a.n_chunk} films), départ fenêtre 0 -> 12 gestes ; « part » = projection du déplacement lu sur le VRAI déplacement (100 % = parfait)")
     for nm_ in ("main", "objet"):
-        X = [np.concatenate([r[j] for r in R if r[0] == nm_]) for j in range(1, 11)]; d, do = X[0], X[1]; mv = np.linalg.norm(d, axis=-1); ok = np.isfinite(mv)
+        X = [np.concatenate([r[j] for r in R if r[0] == nm_]) for j in range(1, 12)]; d, do = X[0], X[1]; mv = np.linalg.norm(d, axis=-1); ok = np.isfinite(mv)
         log(f"--- {nm_} : erreur de lecture du départ {np.nanmean(X[6]):.2f} px (suite figée {np.nanmean(X[7]):.2f} px), de l'arrivée vraie {np.nanmean(X[8]):.2f} px")
         for lo, hi in ((0, 0.5), (0.5, 2), (2, 4), (4, 8), (8, 99)):
             sel = ok & (mv >= lo) & (mv < hi)
             if sel.sum() < 20: continue
-            if lo == 0: log(f"   immobile (< 0.5 px), n={sel.sum():5d} | faux déplacement lu : vrai résumé {np.linalg.norm(X[2][sel], axis=-1).mean():.2f} px | suite VUE {np.linalg.norm(X[3][sel], axis=-1).mean():.2f} | gestes d'un autre {np.linalg.norm(X[4][sel], axis=-1).mean():.2f} | suite FIGÉE {np.linalg.norm(X[5][sel], axis=-1).mean():.2f}"); continue
+            if lo == 0: log(f"   immobile (< 0.5 px), n={sel.sum():5d} | faux déplacement lu : vrai résumé {np.linalg.norm(X[2][sel], axis=-1).mean():.2f} px | suite VUE {np.linalg.norm(X[3][sel], axis=-1).mean():.2f} | gestes d'un autre {np.linalg.norm(X[4][sel], axis=-1).mean():.2f} | suite FIGÉE {np.linalg.norm(X[5][sel], axis=-1).mean():.2f} | en sentant {np.linalg.norm(X[10][sel], axis=-1).mean():.2f}"); continue
             u = d[sel] / mv[sel, None]; part = lambda Y: float((Y[sel] * u).sum(-1).mean() / mv[sel].mean()); mo = np.linalg.norm(do[sel], axis=-1); uo = do[sel] / (mo[:, None] + 1e-9)
             po = lambda Y: float((Y[sel] * uo).sum(-1).mean() / (mo.mean() + 1e-9))
             extra = f" [main qui suit les gestes DONNÉS (ceux de l'autre film) : suite vue {po(X[4]):+.0%}, suite figée {po(X[9]):+.0%}]" if nm_ == "main" else ""
-            log(f"   déplacé de {lo}–{hi} px, n={sel.sum():5d}, réel {mv[sel].mean():.2f} px | vrai résumé {part(X[2]):+.0%} | suite VUE + ses gestes {part(X[3]):+.0%} | suite VUE + gestes d'un autre {part(X[4]):+.0%} | suite FIGÉE + ses gestes {part(X[5]):+.0%} | suite FIGÉE + gestes d'un autre {part(X[9]):+.0%}{extra}")
+            log(f"   déplacé de {lo}–{hi} px, n={sel.sum():5d}, réel {mv[sel].mean():.2f} px | vrai résumé {part(X[2]):+.0%} | suite VUE + ses gestes {part(X[3]):+.0%} | suite VUE + gestes d'un autre {part(X[4]):+.0%} | suite FIGÉE + ses gestes {part(X[5]):+.0%} | suite FIGÉE + gestes d'un autre {part(X[9]):+.0%}{' | suite FIGÉE + ses gestes EN SENTANT (toucher, ouïe, bras du pas) ' + format(part(X[10]), '+.0%') if m.raw else ''}{extra}")
     from av_judge import auc; from av_resume import ridge
     Sk, S0, Pf, Pa, Pv, c0_, ck_ = (torch.cat([x[j] for x in SN]) for j in range(7)); N = len(Sk); tr = torch.arange(N) % 2 == 1; ft = ridge(Sk[tr][:, 1], ck_[tr].float()[:, None]); sel = ~tr & ~c0_; y = ck_[sel].numpy()
     log(f"\n=== I. CE QU'IL VA RESSENTIR (ses sens ANNONCÉS après 12 gestes : ouïe, toucher, bras ; écart aux vrais sens de ce moment-là, plus bas = mieux)")
