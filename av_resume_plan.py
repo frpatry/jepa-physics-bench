@@ -38,12 +38,12 @@ def main():
     log(f"PLANIFIER DANS LE RÉSUMÉ, test avant de jouer : tâche {a.task}, {a.n_ep} scènes, tête au pas {rk['it']}, {a.K} plans par scène")
 
     @torch.no_grad()
-    def enc(bs):                                 # lots (1, T, ...) -> cases et sens de la DERNIÈRE fenêtre (les n dernières images), dé-datés
-        Zs_, Ss_ = [], []
+    def enc(bs, first=False):                    # lots (1, T, ...) -> cases et sens de la DERNIÈRE fenêtre (les n dernières images), dé-datés ; first : la PREMIÈRE fenêtre
+        Zs_, Ss_ = [], []; sl = slice(0, n) if first else slice(T - n, T); cz, cs = (rk["ckZ"].to(dev)[0], rk["ckS"].to(dev)[0]) if first else (ckZ, ckS)
         for i in range(0, len(bs), 64):
             b = {k: torch.cat([x[k] for x in bs[i:i + 64]]) for k in bs[0]}; tok, _ = to_tok0(b, st, v, P_, dev); B = len(tok)
             za = F.layer_norm(tgt(tok, torch.arange(tok.size(1), device=dev).expand(B, -1)).float(), (d,))
-            Zs_.append(za[:, :nv].view(B, T, npf, d)[:, T - n:].mean(1) - ckZ); Ss_.append(za[:, nv:nv + 3 * T].view(B, 3, T, d).transpose(1, 2)[:, T - n:].mean(1) - ckS)
+            Zs_.append(za[:, :nv].view(B, T, npf, d)[:, sl].mean(1) - cz); Ss_.append(za[:, nv:nv + 3 * T].view(B, 3, T, d).transpose(1, 2)[:, sl].mean(1) - cs)
         return torch.cat(Zs_), torch.cat(Ss_)
 
     @torch.no_grad()
@@ -97,7 +97,7 @@ def main():
              ("2 pas à pas, poussée minimale (poussées de 2 à 6 gestes, gardées si l'objet bouge assez en imagination)", lambda rng: macro(), "filtre"),
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
-    if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_)
+    if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n)
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
     for ep in range(a.n_ep):
         env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
@@ -134,14 +134,14 @@ def main():
     log(f"total {time.time() - t_:.0f}s")
 
 
-def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
+def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n):
     """CONTRÔLE DES CHIFFRES (user : « quelque chose cloche ») : chaque maillon mesuré à part, dans les scènes mêmes du test.
     A  l'instrument lit-il l'objet dans CES scènes (départ, arrivée vraie, image-but) ?   B  déplacement réel / lu sur le vrai / lu sur l'imaginé, par tranche
     C  la note « résumé → but » baisse-t-elle quand l'objet approche VRAIMENT du but (objet posé à 100, 75, 50, 25, 0 % du chemin) ? et son bruit quand l'objet ne bouge pas
     D  classement refait SEULEMENT parmi les plans qui déplacent l'objet (sans les ex æquo des plans qui ne touchent pas)"""
     nrm = lambda x: np.linalg.norm(x, axis=-1); cos = lambda u, w: float(u @ w / (np.linalg.norm(u) * np.linalg.norm(w) + 1e-9))
     E = {k: [] for k in ("départ", "arrivée vraie", "arrivée imaginée", "image-but", "plancher (dire le centre)", "plancher (dire la position de départ)", "main suivie")}
-    HZ = {}; BK = {}; TPc, TPi, MONO = [], [], []; NOISE, SLOPE, LIVE = [], [], []; SUB = {}; FR = (1.0, 0.75, 0.5, 0.25, 0.0)
+    HZ = {}; BK = {}; BK2 = {}; E0 = []; TPc, TPi, MONO = [], [], []; NOISE, SLOPE, LIVE = [], [], []; SUB = {}; FR = (1.0, 0.75, 0.5, 0.25, 0.0)
     log(f"   CONTRÔLE : tâche {a.task}, taille des objets × {a.task_scale} (le bébé a vécu avec × {wkw.get('obj_scale', 1.0)}), {a.n_ep} scènes, plans de 12 gestes")
     for ep in range(a.n_ep):
         env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
@@ -164,6 +164,14 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
         if len(ix) >= 5 and tru[ix].std() > 0.3:
             for cn, c in (("note résumé, imaginé", cI), ("note résumé, VRAI résumé d'arrivée", cT), ("instrument, imaginé", gI), ("instrument, VRAI résumé d'arrivée", gT)):
                 A = SUB.setdefault(cn, {"rho": [], "gain": [], "best": [], "moy": []}); A["rho"].append(spearmanr(c[ix], tru[ix])[0]); A["gain"].append(d0 - tru[ix][np.argmin(c[ix])]); A["best"].append(d0 - tru[ix].min()); A["moy"].append(d0 - tru[ix].mean())
+        b1 = env.batch(env.t - n + 1)                                   # F. LE PRÉSENT EN DÉBUT DE FILM : ses n dernières images vécues, puis la suite du film figée (rien du futur)
+        for k_ in ("X", "PROP"): b1[k_][:, n:] = b1[k_][:, n - 1:n]
+        b1["PROP"][:, n:, 2:] = 0; b1["TOUCH"][:, n:] = 0; b1["CMD"][:, n:] = 0; b1["A"] = b1["A"].clone(); b1["A"].view(1, T, -1)[:, n:] = 0
+        Z1, S1 = enc([b1], first=True); r1 = m.read(Z1, S1); p1r = f_obj(r1.cpu())[0].numpy(); E0.append(nrm(p1r - P0)); i1 = roll(r1.expand(K, -1), cand); pi1 = f_obj(i1[:, -1].cpu()).numpy()
+        for k in range(K):
+            bk = "objet pas touché (0 px)" if mv[k] < 0.05 else "0–2 px" if mv[k] < 2 else "2–4 px" if mv[k] < 4 else "plus de 4 px"
+            BK2.setdefault(bk, []).append((mv[k], nrm(pi1[k] - p1r), cos(pi1[k] - p1r, PT[k] - P0), nrm(pi1[k] - PT[k])))
+        for h_ in (1, 2, 4, 8, 12): HZ.setdefault((0.06, "PRÉSENT EN DÉBUT DE FILM, tous"), {}).setdefault(h_, []).extend(nrm(f_obj(i1[:, h_ - 1].cpu()).numpy()[mv < 0.05] - P0))
         for sd in (0.015, 0.03, 0.06):                                  # E. objet PAS TOUCHÉ : où l'imagination le met-elle, pas après pas, selon la force des gestes ?
             c2 = plans(rng, 24, 12, sd=sd); r2 = [play(env, c) for c in c2]; ok = np.array([float(np.linalg.norm(r[0].P - env.P)) * H < 0.05 for r in r2])
             blk = np.array([float(np.linalg.norm(r[0].Hp - (env.Hp + np.clip(c, -VMAX, VMAX).sum(0)))) > 0.03 for r, c in zip(r2, c2)]); i2 = roll(r0.expand(len(c2), -1), c2)
@@ -189,6 +197,9 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
     for cn, A in SUB.items(): log(f"   {cn:>36s} | accord {np.mean(A['rho']):+.2f} (sur {len(A['rho'])} scènes) | plan choisi : gain {np.mean(A['gain']):+.2f} px (au hasard {np.mean(A['moy']):+.2f}, meilleur possible {np.mean(A['best']):+.2f})")
     log("\n=== E. OBJET PAS TOUCHÉ : erreur (px) de sa position lue dans l'IMAGINÉ après 1 / 2 / 4 / 8 / 12 gestes (au départ, sur le vrai : %.2f px)" % np.mean(E["départ"]))
     for (sd, nm_), d_ in sorted(HZ.items()): log(f"   gestes de force {sd * H:.1f} px par pas en moyenne, {nm_:>32s} ({len(d_[1]):4d} plans) : {' / '.join(f'{np.mean(d_[h_]):.2f}' for h_ in (1, 2, 4, 8, 12))}")
+    log("\n=== F. MÊME CHOSE EN PARTANT DU PRÉSENT PLACÉ EN DÉBUT DE FILM (comme à l'entraînement de la tête ; la suite du film est figée, rien du futur) : lecture du départ %.2f px" % np.mean(E0))
+    for bk in ("objet pas touché (0 px)", "0–2 px", "2–4 px", "plus de 4 px"):
+        if bk in BK2: X = np.array(BK2[bk]); log(f"   {bk:>24s} ({len(X):4d} plans) : réel {X[:, 0].mean():.2f} px | imaginé {X[:, 1].mean():.2f} px, direction {X[:, 2].mean():+.2f} | erreur de position à l'arrivée {X[:, 3].mean():.2f} px")
     log(f"total {time.time() - t_:.0f}s")
 
 
