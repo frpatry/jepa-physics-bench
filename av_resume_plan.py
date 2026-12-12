@@ -27,7 +27,7 @@ from av_plan0 import Push0, VMAX
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=40)
-    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--check", type=int, default=0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--check", type=int, default=0); p.add_argument("--n_chunk", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T; av_plan0.T = T
@@ -98,6 +98,7 @@ def main():
              ("2 pas à pas, poussée minimale (poussées de 2 à 6 gestes, gardées si l'objet bouge assez en imagination)", lambda rng: macro(), "filtre"),
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
+    if a.check == 2: return check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_)
     if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n)
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
     for ep in range(a.n_ep):
@@ -209,6 +210,46 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n):
     log("\n=== G. MÊME DÉPART EN DÉBUT DE FILM, mais l'œil a VU LA SUITE du film (le plan joué pour de vrai) avant que la tête résume le départ — comme à l'entraînement : lecture du départ %.2f px" % np.mean(E1))
     for bk in ("objet pas touché (0 px)", "0–2 px", "2–4 px", "plus de 4 px"):
         if bk in BK3: X = np.array(BK3[bk]); log(f"   {bk:>24s} ({len(X):4d} plans) : réel {X[:, 0].mean():.2f} px | imaginé {X[:, 1].mean():.2f} px, direction {X[:, 2].mean():+.2f} | erreur de position à l'arrivée {X[:, 3].mean():.2f} px | erreur de lecture du DÉPART {X[:, 4].mean():.2f} px")
+    log(f"total {time.time() - t_:.0f}s")
+
+
+def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
+    """SECONDE MESURE INDÉPENDANTE (user sceptique) : dans le JEU LIBRE du bébé (pas les scènes de la tâche), avec le déroulé m.roll de l'entraînement.
+    Départ = fenêtre 0, 12 gestes -> fenêtre 12. Trois cas : suite VUE + ses gestes (= entraînement) | suite VUE + gestes d'UN AUTRE film | suite FIGÉE + ses gestes.
+    Mesure sans biais de bruit : PROJECTION du déplacement imaginé sur le vrai déplacement (part retrouvée, 100 % = parfait, 0 % = rien). Main ET objet."""
+    k = nI - 1; kw = {**we, "obj_scale": float(wkw.get("obj_scale", 1.0))}
+    def data(seed):
+        w0 = gen_world0(250, "0e", T, H, seed=seed, nobj=(1, 1), **kw); b = to_torch(to_np([w0])); bf = {k_: x.clone() for k_, x in b.items()}
+        for k_ in ("X", "PROP"): bf[k_][:, n:] = bf[k_][:, n - 1:n]
+        bf["PROP"][:, n:, 2:] = 0; bf["TOUCH"][:, n:] = 0; bf["CMD"][:, n:] = 0; bf["A"].view(250, T, -1)[:, n:] = 0
+        lab = lambda key, wi: torch.from_numpy((w0[key][:, wi:wi + n, 0] if key == "POS" else w0[key][:, wi:wi + n]).mean(1) * H).float()
+        return b, bf, b["CMD"].float().to(dev) / 0.05, lab
+    def summ(b, wi): return torch.cat([m.read(*enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=wi)) for i in (0, 125)])
+    Xh, Yh = [], []
+    for c0 in range(4):
+        b, bf, cmd, lab = data(666_000 + c0)
+        for wi in (0, 6, k): Xh.append(summ(b, wi).cpu()); Yh.append(lab("HAND", wi))
+        Xh.append(summ(bf, 0).cpu()); Yh.append(lab("HAND", 0))
+    torch.set_grad_enabled(True); f_hand = mlp_fit(torch.cat(Xh), torch.cat(Yh), dev); torch.set_grad_enabled(False); R = []
+    for c0 in range(a.n_chunk):
+        b, bf, cmd, lab = data(999_000 + c0); r0, rT, rF = summ(b, 0), summ(b, k), summ(bf, 0); perm = torch.roll(torch.arange(250), 7).to(dev)
+        im = {"vue": m.roll(r0, cmd, 0, k, n)[0][-1], "autre": m.roll(r0, cmd[perm], 0, k, n)[0][-1], "figée": m.roll(rF, cmd, 0, k, n)[0][-1]}
+        for nm_, f, key in (("objet", f_obj, "POS"), ("main", f_hand, "HAND")):
+            p0, pT = lab(key, 0), lab(key, k); q0, qF, qT = f(r0.cpu()), f(rF.cpu()), f(rT.cpu())
+            R.append((nm_, (pT - p0).numpy(), (pT - p0)[perm.cpu()].numpy(), (qT - q0).numpy(), (f(im["vue"].cpu()) - q0).numpy(), (f(im["autre"].cpu()) - q0).numpy(), (f(im["figée"].cpu()) - qF).numpy(),
+                      (q0 - p0).norm(dim=-1).numpy(), (qF - p0).norm(dim=-1).numpy(), (qT - pT).norm(dim=-1).numpy()))
+        log(f"   lot {c0 + 1}/{a.n_chunk} | {time.time() - t_:.0f}s")
+    log(f"\n=== H. SECONDE MESURE, JEU LIBRE DU BÉBÉ ({250 * a.n_chunk} films), départ fenêtre 0 -> 12 gestes ; « part » = projection du déplacement lu sur le VRAI déplacement (100 % = parfait)")
+    for nm_ in ("main", "objet"):
+        X = [np.concatenate([r[j] for r in R if r[0] == nm_]) for j in range(1, 10)]; d, do = X[0], X[1]; mv = np.linalg.norm(d, axis=-1); ok = np.isfinite(mv)
+        log(f"--- {nm_} : erreur de lecture du départ {np.nanmean(X[6]):.2f} px (suite figée {np.nanmean(X[7]):.2f} px), de l'arrivée vraie {np.nanmean(X[8]):.2f} px")
+        for lo, hi in ((0, 0.5), (0.5, 2), (2, 4), (4, 8), (8, 99)):
+            sel = ok & (mv >= lo) & (mv < hi)
+            if sel.sum() < 20: continue
+            if lo == 0: log(f"   immobile (< 0.5 px), n={sel.sum():5d} | faux déplacement lu : vrai résumé {np.linalg.norm(X[2][sel], axis=-1).mean():.2f} px | suite VUE {np.linalg.norm(X[3][sel], axis=-1).mean():.2f} | gestes d'un autre {np.linalg.norm(X[4][sel], axis=-1).mean():.2f} | suite FIGÉE {np.linalg.norm(X[5][sel], axis=-1).mean():.2f}"); continue
+            u = d[sel] / mv[sel, None]; part = lambda Y: float((Y[sel] * u).sum(-1).mean() / mv[sel].mean()); mo = np.linalg.norm(do[sel], axis=-1); uo = do[sel] / (mo[:, None] + 1e-9)
+            extra = f" [gestes d'un autre : part de SON déplacement à lui (celui des gestes joués) {float((X[4][sel] * uo).sum(-1).mean() / (mo.mean() + 1e-9)):+.0%}]" if nm_ == "main" else ""
+            log(f"   déplacé de {lo}–{hi} px, n={sel.sum():5d}, réel {mv[sel].mean():.2f} px | vrai résumé {part(X[2]):+.0%} | suite VUE + ses gestes {part(X[3]):+.0%} | suite VUE + gestes d'un autre {part(X[4]):+.0%} | suite FIGÉE + ses gestes {part(X[5]):+.0%}{extra}")
     log(f"total {time.time() - t_:.0f}s")
 
 
