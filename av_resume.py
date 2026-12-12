@@ -83,6 +83,7 @@ def main():
     p.add_argument("--tavg", type=int, default=4, help="images moyennées dans chaque résumé (le tremblement des latents se divise par √n)")
     p.add_argument("--senses", type=int, default=1, help="1 = le lecteur voit aussi ses trois sens du même moment")
     p.add_argument("--reg_w", type=float, default=1.0); p.add_argument("--sens_w", type=float, default=1.0); p.add_argument("--eye_w", type=float, default=1.0); p.add_argument("--live", type=float, default=0.5, help="part des lots joués EN SENTANT"); p.add_argument("--tau", type=float, default=0.1); p.add_argument("--D", type=int, default=512); p.add_argument("--M", type=int, default=4, help="nombre de regards"); p.add_argument("--cell_w", type=float, default=1.0)
+    p.add_argument("--nofut", type=int, default=0, help="1 = SANS FUITE DU FUTUR : le départ de l'imagination est résumé par un œil qui n'a vu que le passé (la suite du film est figée, sens muets)")
     p.add_argument("--seed", type=int, default=0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -96,11 +97,17 @@ def main():
         f"résumé de {a.D} nombres, moyenne de {n} images, horizons 1..{a.kmax}")
 
     @torch.no_grad()
-    def latents(b):                              # lot -> cases (B, nI, npf, d) et sens (B, nI, 3, d) moyennés sur n images, gestes (B, T, 2)
+    def cut(b, f):                               # le film arrêté à l'image f : la suite est figée (image et bras répétés, vitesse nulle, toucher et ouïe muets) -> rien du futur
+        c = {k_: x.clone() for k_, x in b.items()}; B = len(c["X"])
+        for k_ in ("X", "PROP"): c[k_][:, f + 1:] = c[k_][:, f:f + 1]
+        c["PROP"][:, f + 1:, 2:] = 0; c["TOUCH"][:, f + 1:] = 0; c["CMD"][:, f + 1:] = 0; c["A"].view(B, T, -1)[:, f + 1:] = 0; return c
+
+    @torch.no_grad()
+    def latents(b, upd=True):                              # lot -> cases (B, nI, npf, d) et sens (B, nI, 3, d) moyennés sur n images, gestes (B, T, 2)
         tok, cmd = to_tok0(b, st, v, P_, dev); B = len(tok); za = F.layer_norm(tgt(tok, torch.arange(tok.size(1), device=dev).expand(B, -1)).float(), (d,))
         Z = za[:, :nv].view(B, T, npf, d); Zs = za[:, nv:nv + 3 * T].view(B, 3, T, d).transpose(1, 2)
         A, As = torch.stack([Z[:, i:i + n].mean(1) for i in range(nI)], 1), torch.stack([Zs[:, i:i + n].mean(1) for i in range(nI)], 1)
-        if m.training:
+        if m.training and upd:
             w_ = max(0.02, 1.0 / (ckn[0] + 1)); ckZ.mul_(1 - w_).add_(w_ * A.mean(0)); ckS.mul_(1 - w_).add_(w_ * As.mean(0)); ckn[0] += 1
         return A - ckZ, As - ckS, cmd                                                                              # dé-datés
 
@@ -159,10 +166,13 @@ def main():
         S.wkw["obj_scale"] = 1.0 if rng.random() < 0.5 else sc
         b1, b2 = S.next(), S.next(); b = {k_: torch.cat([b1[k_], b2[k_]]) for k_ in b1}; hc = b["TOUCH"].abs().sum((1, 2)) > 0
         ic, in_ = torch.where(hc)[0], torch.where(~hc)[0]; nc = min(len(ic), int(round(a.contact * a.bs))); pick = torch.cat([ic[torch.randperm(len(ic))[:nc]], in_[torch.randperm(len(in_))[:a.bs - nc]]])
-        A, As, cmd = latents({k_: x[pick] for k_, x in b.items()}); B = len(A); SA = read_all(A, As); SE = read_all(A, None)         # vrais résumés (dé-datés) de toutes les images : complets, et yeux seuls
+        bp = {k_: x[pick] for k_, x in b.items()}; A, As, cmd = latents(bp); B = len(A); SA = read_all(A, As); SE = read_all(A, None)         # vrais résumés (dé-datés) de toutes les images : complets, et yeux seuls
         le = F.smooth_l1_loss(SE, SA.detach(), beta=0.1)                                                                               # c : yeux seuls ≈ complet (l'image-but n'a pas de sens)
         k = int(rng.integers(1, a.kmax + 1)); i0 = int(rng.integers(0, nI - k)); live = rng.random() < a.live
-        r0 = torch.where(torch.rand(B, 1, device=dev) < 0.5, SE[:, i0], SA[:, i0]); pre, post = m.roll(r0, cmd, i0, k, n, S=As if live else None)
+        if a.nofut:                              # départ SANS futur : même film arrêté à l'image du présent (i0 + n - 1)
+            Ac, Asc, _ = latents(cut(bp, i0 + n - 1), upd=False); r0 = torch.where(torch.rand(B, 1, device=dev) < 0.5, m.read(Ac[:, i0], None), m.read(Ac[:, i0], Asc[:, i0]))
+        else: r0 = torch.where(torch.rand(B, 1, device=dev) < 0.5, SE[:, i0], SA[:, i0])
+        pre, post = m.roll(r0, cmd, i0, k, n, S=As if live else None)
         tc = A.flatten(0, 1)[:, None].expand(-1, m.M, -1, -1); lx = F.smooth_l1_loss(m.resay(SA.flatten(0, 1)), tc, beta=0.1) + F.smooth_l1_loss(m.resay(pre[-1]), A[:, i0 + k][:, None].expand(-1, m.M, -1, -1), beta=0.1)   # e, f : chaque regard redit les cases (vraies, et imaginées au dernier pas)
         cand = F.normalize(m.g(SA), dim=-1); lc = lr_ = ls = 0.0; acc = 0.0; y = torch.full((B,), 0, device=dev, dtype=torch.long)      # a : candidats = les moments de SA scène seulement
         for j in range(k):
