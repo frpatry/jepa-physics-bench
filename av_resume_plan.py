@@ -223,21 +223,25 @@ def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
         for k_ in ("X", "PROP"): bf[k_][:, n:] = bf[k_][:, n - 1:n]
         bf["PROP"][:, n:, 2:] = 0; bf["TOUCH"][:, n:] = 0; bf["CMD"][:, n:] = 0; bf["A"].view(250, T, -1)[:, n:] = 0
         lab = lambda key, wi: torch.from_numpy((w0[key][:, wi:wi + n, 0] if key == "POS" else w0[key][:, wi:wi + n]).mean(1) * H).float()
-        return b, bf, b["CMD"].float().to(dev) / 0.05, lab
+        ct = lambda wi: torch.from_numpy(np.abs(w0["TOUCH"][:, wi:wi + n]).sum((1, 2)) > 0)
+        return b, bf, b["CMD"].float().to(dev) / 0.05, lab, ct
+    def sens(b, wi): return torch.cat([enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=wi)[1] for i in (0, 125)])
+    SN = []
     def summ(b, wi): return torch.cat([m.read(*enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=wi)) for i in (0, 125)])
     Xh, Yh = [], []
     for c0 in range(4):
-        b, bf, cmd, lab = data(666_000 + c0)
+        b, bf, cmd, lab, ct = data(666_000 + c0)
         for wi in (0, 6, k): Xh.append(summ(b, wi).cpu()); Yh.append(lab("HAND", wi))
         Xh.append(summ(bf, 0).cpu()); Yh.append(lab("HAND", 0))
     torch.set_grad_enabled(True); f_hand = mlp_fit(torch.cat(Xh), torch.cat(Yh), dev); torch.set_grad_enabled(False); R = []
     for c0 in range(a.n_chunk):
-        b, bf, cmd, lab = data(999_000 + c0); r0, rT, rF = summ(b, 0), summ(b, k), summ(bf, 0); perm = torch.roll(torch.arange(250), 7).to(dev)
+        b, bf, cmd, lab, ct = data(999_000 + c0); r0, rT, rF = summ(b, 0), summ(b, k), summ(bf, 0); perm = torch.roll(torch.arange(250), 7).to(dev)
         im = {"vue": m.roll(r0, cmd, 0, k, n)[0][-1], "autre": m.roll(r0, cmd[perm], 0, k, n)[0][-1], "figée": m.roll(rF, cmd, 0, k, n)[0][-1], "figée_autre": m.roll(rF, cmd[perm], 0, k, n)[0][-1]}
         for nm_, f, key in (("objet", f_obj, "POS"), ("main", f_hand, "HAND")):
             p0, pT = lab(key, 0), lab(key, k); q0, qF, qT = f(r0.cpu()), f(rF.cpu()), f(rT.cpu())
             R.append((nm_, (pT - p0).numpy(), (pT - p0)[perm.cpu()].numpy(), (qT - q0).numpy(), (f(im["vue"].cpu()) - q0).numpy(), (f(im["autre"].cpu()) - q0).numpy(), (f(im["figée"].cpu()) - qF).numpy(),
                       (q0 - p0).norm(dim=-1).numpy(), (qF - p0).norm(dim=-1).numpy(), (qT - pT).norm(dim=-1).numpy(), (f(im["figée_autre"].cpu()) - qF).numpy()))
+        Sk, S0 = sens(b, k).cpu(), sens(bf, 0).cpu(); d_ = Sk.size(-1); SN.append((Sk, S0, m.sh(im["figée"]).view(-1, 3, d_).cpu(), m.sh(im["figée_autre"]).view(-1, 3, d_).cpu(), m.sh(im["vue"]).view(-1, 3, d_).cpu(), ct(0), ct(k)))
         log(f"   lot {c0 + 1}/{a.n_chunk} | {time.time() - t_:.0f}s")
     log(f"\n=== H. SECONDE MESURE, JEU LIBRE DU BÉBÉ ({250 * a.n_chunk} films), départ fenêtre 0 -> 12 gestes ; « part » = projection du déplacement lu sur le VRAI déplacement (100 % = parfait)")
     for nm_ in ("main", "objet"):
@@ -251,6 +255,12 @@ def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
             po = lambda Y: float((Y[sel] * uo).sum(-1).mean() / (mo.mean() + 1e-9))
             extra = f" [main qui suit les gestes DONNÉS (ceux de l'autre film) : suite vue {po(X[4]):+.0%}, suite figée {po(X[9]):+.0%}]" if nm_ == "main" else ""
             log(f"   déplacé de {lo}–{hi} px, n={sel.sum():5d}, réel {mv[sel].mean():.2f} px | vrai résumé {part(X[2]):+.0%} | suite VUE + ses gestes {part(X[3]):+.0%} | suite VUE + gestes d'un autre {part(X[4]):+.0%} | suite FIGÉE + ses gestes {part(X[5]):+.0%} | suite FIGÉE + gestes d'un autre {part(X[9]):+.0%}{extra}")
+    from av_judge import auc; from av_resume import ridge
+    Sk, S0, Pf, Pa, Pv, c0_, ck_ = (torch.cat([x[j] for x in SN]) for j in range(7)); N = len(Sk); tr = torch.arange(N) % 2 == 1; ft = ridge(Sk[tr][:, 1], ck_[tr].float()[:, None]); sel = ~tr & ~c0_; y = ck_[sel].numpy()
+    log(f"\n=== I. CE QU'IL VA RESSENTIR (ses sens ANNONCÉS après 12 gestes : ouïe, toucher, bras ; écart aux vrais sens de ce moment-là, plus bas = mieux)")
+    log(f"   suite FIGÉE + ses gestes {float((Pf - Sk).abs().mean()):.3f} | suite FIGÉE + gestes d'un autre {float((Pa - Sk).abs().mean()):.3f} | suite VUE + ses gestes {float((Pv - Sk).abs().mean()):.3f} | recopier ses sens du départ {float((S0 - Sk).abs().mean()):.3f} | dire la moyenne {float((Sk - Sk.mean(0)).abs().mean()):.3f}")
+    for j_, nm_ in enumerate(("ouïe", "toucher", "bras")): log(f"      {nm_:>8s} : figée + ses gestes {float((Pf[:, j_] - Sk[:, j_]).abs().mean()):.3f} | figée + gestes d'un autre {float((Pa[:, j_] - Sk[:, j_]).abs().mean()):.3f} | suite vue {float((Pv[:, j_] - Sk[:, j_]).abs().mean()):.3f} | recopier {float((S0[:, j_] - Sk[:, j_]).abs().mean()):.3f}")
+    log(f"   CONTACT À VENIR (pas de contact au départ, {y.mean():.0%} en auront un) lu sur son toucher annoncé : vrai toucher {auc(ft(Sk[sel][:, 1])[:, 0].numpy(), y):.2f} | figée + ses gestes {auc(ft(Pf[sel][:, 1])[:, 0].numpy(), y):.2f} | figée + gestes d'un autre {auc(ft(Pa[sel][:, 1])[:, 0].numpy(), y):.2f} | suite vue + ses gestes {auc(ft(Pv[sel][:, 1])[:, 0].numpy(), y):.2f} (0.50 = hasard)")
     log(f"total {time.time() - t_:.0f}s")
 
 
