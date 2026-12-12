@@ -249,6 +249,11 @@ def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_, rawsens):
     for nm_ in ("main", "objet"):
         X = [np.concatenate([r[j] for r in R if r[0] == nm_]) for j in range(1, 12)]; d, do = X[0], X[1]; mv = np.linalg.norm(d, axis=-1); ok = np.isfinite(mv)
         log(f"--- {nm_} : erreur de lecture du départ {np.nanmean(X[6]):.2f} px (suite figée {np.nanmean(X[7]):.2f} px), de l'arrivée vraie {np.nanmean(X[8]):.2f} px")
+        if nm_ == "objet":                       # CONTRE-VÉRIFICATION : l'objet imaginé suit-il simplement la MAIN ? objet resté immobile en vrai, main déplacée de plus de 4 px
+            dH = np.concatenate([r[1] for r in R if r[0] == "main"]); mh = np.linalg.norm(dH, axis=-1); sh_ = ok & (mv < 0.5) & (mh > 4); uh = dH[sh_] / mh[sh_, None]; ph = lambda Y: float((Y[sh_] * uh).sum(-1).mean())
+            log(f"   CONTRE-VÉRIFICATION objet IMMOBILE en vrai, main déplacée de {mh[sh_].mean():.1f} px (n={sh_.sum()}) : déplacement de l'objet lu DANS LE SENS DE LA MAIN (0 px = bien) : vrai résumé {ph(X[2]):+.2f} px | suite vue + ses gestes {ph(X[3]):+.2f} | suite figée + ses gestes {ph(X[5]):+.2f} | suite figée + gestes d'un autre {ph(X[9]):+.2f}")
+            sm = ok & (mv >= 2); um = d[sm] / mv[sm, None]; uhm = dH[sm] / (mh[sm, None] + 1e-9); al = (um * uhm).sum(-1)
+            log(f"   objets déplacés de ≥ 2 px (n={sm.sum()}) : leur vrai déplacement est aligné sur celui de la main à {al.mean():+.2f} (cosinus moyen) -> un objet imaginé qui « suit la main » gagnerait déjà {float(((dH[sm] * um).sum(-1)).mean() / mv[sm].mean()):+.0%} sans rien savoir du contact")
         for lo, hi in ((0, 0.5), (0.5, 2), (2, 4), (4, 8), (8, 99)):
             sel = ok & (mv >= lo) & (mv < hi)
             if sel.sum() < 20: continue
