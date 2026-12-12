@@ -141,7 +141,7 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
     D  classement refait SEULEMENT parmi les plans qui déplacent l'objet (sans les ex æquo des plans qui ne touchent pas)"""
     nrm = lambda x: np.linalg.norm(x, axis=-1); cos = lambda u, w: float(u @ w / (np.linalg.norm(u) * np.linalg.norm(w) + 1e-9))
     E = {k: [] for k in ("départ", "arrivée vraie", "arrivée imaginée", "image-but", "plancher (dire le centre)", "plancher (dire la position de départ)", "main suivie")}
-    BK = {}; TPc, TPi, MONO = [], [], []; NOISE, SLOPE, LIVE = [], [], []; SUB = {}; FR = (1.0, 0.75, 0.5, 0.25, 0.0)
+    HZ = {}; BK = {}; TPc, TPi, MONO = [], [], []; NOISE, SLOPE, LIVE = [], [], []; SUB = {}; FR = (1.0, 0.75, 0.5, 0.25, 0.0)
     log(f"   CONTRÔLE : tâche {a.task}, taille des objets × {a.task_scale} (le bébé a vécu avec × {wkw.get('obj_scale', 1.0)}), {a.n_ep} scènes, plans de 12 gestes")
     for ep in range(a.n_ep):
         env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
@@ -164,6 +164,12 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
         if len(ix) >= 5 and tru[ix].std() > 0.3:
             for cn, c in (("note résumé, imaginé", cI), ("note résumé, VRAI résumé d'arrivée", cT), ("instrument, imaginé", gI), ("instrument, VRAI résumé d'arrivée", gT)):
                 A = SUB.setdefault(cn, {"rho": [], "gain": [], "best": [], "moy": []}); A["rho"].append(spearmanr(c[ix], tru[ix])[0]); A["gain"].append(d0 - tru[ix][np.argmin(c[ix])]); A["best"].append(d0 - tru[ix].min()); A["moy"].append(d0 - tru[ix].mean())
+        for sd in (0.015, 0.03, 0.06):                                  # E. objet PAS TOUCHÉ : où l'imagination le met-elle, pas après pas, selon la force des gestes ?
+            c2 = plans(rng, 24, 12, sd=sd); r2 = [play(env, c) for c in c2]; ok = np.array([float(np.linalg.norm(r[0].P - env.P)) * H < 0.05 for r in r2])
+            blk = np.array([float(np.linalg.norm(r[0].Hp - (env.Hp + np.clip(c, -VMAX, VMAX).sum(0)))) > 0.03 for r, c in zip(r2, c2)]); i2 = roll(r0.expand(len(c2), -1), c2)
+            for nm_, sel in (("main libre", ok & ~blk), ("main bloquée (mur, bout du bras)", ok & blk)):
+                if sel.any():
+                    for h_ in (1, 2, 4, 8, 12): HZ.setdefault((sd, nm_), {}).setdefault(h_, []).extend(nrm(f_obj(i2[:, h_ - 1].cpu()).numpy()[sel] - P0))
         Zf, _ = enc([goal_batch(env, env.Hp, P=env.g + f * (env.P - env.g)) for f in FR]); rf = m.read(Zf, None)       # objet POSÉ sur le chemin départ -> but, même main, même angle
         c = (rf - rg0).abs().mean(-1).cpu().numpy(); TPc.append(c); TPi.append(nrm(f_obj(rf.cpu()).numpy() - g)); MONO.append(bool(np.all(np.diff(c) < 0)))
         SLOPE.append((c[0] - c[1]) / (0.25 * d0 + 1e-9)); LIVE.append(float((r0 - rg0).abs().mean()))
@@ -181,6 +187,8 @@ def check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_):
     log(f"   note du résumé VÉCU de départ (avec ses sens) : {np.mean(LIVE):.4f} | note de la même scène en image figée, yeux seuls : {TPc[:, 0].mean():.4f}")
     log("\n=== D. CLASSEMENT REFAIT SEULEMENT PARMI LES PLANS QUI DÉPLACENT L'OBJET (≥ 0.5 px), 12 gestes")
     for cn, A in SUB.items(): log(f"   {cn:>36s} | accord {np.mean(A['rho']):+.2f} (sur {len(A['rho'])} scènes) | plan choisi : gain {np.mean(A['gain']):+.2f} px (au hasard {np.mean(A['moy']):+.2f}, meilleur possible {np.mean(A['best']):+.2f})")
+    log("\n=== E. OBJET PAS TOUCHÉ : erreur (px) de sa position lue dans l'IMAGINÉ après 1 / 2 / 4 / 8 / 12 gestes (au départ, sur le vrai : %.2f px)" % np.mean(E["départ"]))
+    for (sd, nm_), d_ in sorted(HZ.items()): log(f"   gestes de force {sd * H:.1f} px par pas en moyenne, {nm_:>32s} ({len(d_[1]):4d} plans) : {' / '.join(f'{np.mean(d_[h_]):.2f}' for h_ in (1, 2, 4, 8, 12))}")
     log(f"total {time.time() - t_:.0f}s")
 
 
