@@ -27,6 +27,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=30)
     p.add_argument("--steps", type=int, default=36); p.add_argument("--K", type=int, default=48); p.add_argument("--hz", type=int, default=12); p.add_argument("--lam", type=float, default=1.0); p.add_argument("--cost", default="fin"); p.add_argument("--keep", type=int, default=0)
     p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0)   # LOIN : --dmin 0.35 --dmax 0.5 (objet–but), --hmin 0.3 --hmax 0.5 (main–objet)
+    p.add_argument("--viz", default=""); p.add_argument("--viz_ep", default="0,1,2"); p.add_argument("--viz_every", type=int, default=8)   # VOIR LES PLANS : une planche par épisode et par façon
     p.add_argument("--oracle", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--gifs", default=""); p.add_argument("--n_gif", type=int, default=3); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -87,12 +88,35 @@ def main():
         return c.cpu().numpy()
     def withprev(cand, prev):                    # GARDER LA SUITE du plan choisi au geste précédent parmi les candidats (sinon un plan « pousser puis ramener » est oublié après son 1er geste)
         return cand if prev is None or not a.keep else np.concatenate([cand, np.concatenate([prev[1:], prev[-1:]])[None]])
+    VZ = dict(on=False, j=0, rec=[])
+    def snap(env, cand, c, i):                   # INSTRUMENT (pour l'œil du user) : le trajet de la main de chaque plan (son bras : position + somme des gestes) ; chaque plan joué pour de vrai pour savoir lequel était le meilleur
+        paths, tru, obj = [], [], None
+        for q, cd in enumerate(cand):
+            h = env.Hp.copy(); pa = [h.copy()]; e = copy.deepcopy(env); po = [e.P.copy()]
+            for g in cd: h = env.place(h + np.clip(g, -VMAX, VMAX)); pa.append(h.copy()); e.step(g, render=False); po.append(e.P.copy())
+            paths.append(np.stack(pa)); tru.append(e.dist())
+            if q == i: obj = np.stack(po)
+        VZ["rec"].append(dict(j=VZ["j"], img=env.X[env.t].copy(), paths=np.stack(paths), c=np.asarray(c), i=i, best=int(np.argmin(tru)), obj=obj, g=env.g.copy(), d=env.dist() * H, gain=(env.dist() - np.array(tru)) * H))
+    def planche(path, titre):
+        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+        R_ = VZ["rec"]; n_ = len(R_); nc = -(-n_ // 2); fig, ax = plt.subplots(2, nc, figsize=(3.4 * nc, 7.4), squeeze=False)
+        for a_ in ax.flat: a_.axis("off")
+        for a_, s_ in zip(ax.flat, R_):
+            a_.imshow(np.clip(s_["img"], 0, 1), extent=(0, 1, 1, 0), interpolation="nearest"); rk = np.argsort(np.argsort(s_["c"])) / max(len(s_["c"]) - 1, 1)
+            for pa, r_ in zip(s_["paths"], rk): a_.plot(pa[:, 0], pa[:, 1], color=plt.cm.coolwarm(r_), lw=0.6, alpha=0.55)
+            pb = s_["paths"][s_["best"]]; a_.plot(pb[:, 0], pb[:, 1], color="lime", lw=2.2, ls="--"); pc = s_["paths"][s_["i"]]; a_.plot(pc[:, 0], pc[:, 1], color="yellow", lw=2.4)
+            a_.plot(s_["obj"][:, 0], s_["obj"][:, 1], color="cyan", lw=2.0); a_.plot(*s_["g"], marker="x", color="white", ms=9, mew=2); a_.set_xlim(0, 1); a_.set_ylim(1, 0)
+            a_.set_title(f"geste {s_['j']} | objet à {s_['d']:.1f} px du but\nson choix {s_['gain'][s_['i']]:+.1f} px, le vrai meilleur {s_['gain'][s_['best']]:+.1f}", fontsize=9)
+        fig.suptitle(titre + "\nfin = les plans essayés (bleu = bien notés par lui, rouge = mal notés) | JAUNE = le plan qu'il choisit | VERT pointillé = le plan qui était vraiment le meilleur | CYAN = où va l'objet si son plan est joué | croix = le but", fontsize=10)
+        fig.tight_layout(); fig.savefig(path, dpi=70, facecolor="black" if False else "white"); plt.close(fig); VZ["rec"] = []
     def choose(env, rng, r, R, lam, cem, gh, prev):
         s_ = draw(rng, a.K); cand = withprev(expand(s_), prev); c = cost(r, R, goal(env, ends(env, cand, gh)), cand, lam)
         for _ in range(3 if cem else 0):
             el = s_[np.argsort(c[:a.K])[:8]]; s_ = np.concatenate([el, np.clip(el.mean(0) + np.maximum(el.std(0), 0.01) * rng.normal(0, 1, (a.K - 8, ns, 2)), -VMAX, VMAX)])
             cand = withprev(expand(s_), prev); c = cost(r, R, goal(env, ends(env, cand, gh)), cand, lam)
-        return cand[int(np.argmin(c))]
+        i = int(np.argmin(c))
+        if VZ["on"] and VZ["j"] % a.viz_every == 0: snap(env, cand, c, i)
+        return cand[i]
     def oracle(env, rng, prev):                  # mêmes règles : suite du plan précédent gardée, note = distance vraie (moyenne sur les pas du plan, ou à la fin)
         cand = withprev(expand(draw(rng, 24)), prev); ds = []
         for c in cand:
@@ -142,12 +166,14 @@ def main():
                 else:
                     k_eye, feel, lam, cem, blur, gh = cf
                     if r is None or (k_eye and j % k_eye == 0): r, R = eye(env, blur)
+                    VZ["on"] = bool(a.viz) and str(ep) in a.viz_ep.split(","); VZ["j"] = j
                     prev = choose(env, rng, r, R, lam, cem, gh, prev); g = prev[0]
                 env.step(g); D.append(env.dist() * H); G.append(float(np.linalg.norm(g)) * H)
                 if isinstance(cf, tuple) and cf[1]: r = m.feel(m.step(r, torch.from_numpy(env.CMD[env.t]).float().to(dev)[None] / 0.05), felt(env))
             D = np.array(D); Pp = env.POS[t0:env.t + 1] * H; mvs = np.linalg.norm(np.diff(Pp, axis=0), axis=-1); tc = np.abs(env.TOUCH[t0 + 1:env.t + 1]).sum(-1) > 0; push = mvs > 0.2
             RES[nm].append(dict(d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), touch=tc.mean(), any=tc.any(), first=int(np.argmax(tc)) if tc.any() else a.steps, path=mvs.sum(), pushes=int(push.sum()),
                                 good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan, still=float((np.array(G) < 0.05).mean()), gmean=float(np.mean(G)), hand=float(np.linalg.norm(env.HAND[env.t] - env.HAND[t0])) * H, hg=float(np.linalg.norm(env.HAND[env.t] - env.g)) * H, second=bool(tc[a.steps // 2:].any())))
+            if VZ["rec"]: os.makedirs(a.viz, exist_ok=True); planche(os.path.join(a.viz, f"plans_{nm.split()[0]}_ep{ep}.jpg"), f"{nm[:60]} — épisode {ep} : objet de {D[0]:.1f} à {D[-1]:.1f} px du but")
             if a.gifs and ep < a.n_gif: save_gif(env, t0, os.path.join(a.gifs, f"{nm.split()[0]}_ep{ep}.gif"), f"{nm[:34]} | {D[0]:.1f} -> {D[-1]:.1f} px")
         if (ep + 1) % 5 == 0: log(f"   épisode {ep + 1}/{a.n_ep} | {time.time() - t_:.0f}s")
     D_ = DG.pop("_"); log(f"\n=== CONTRE-VÉRIFICATION AU 1er GESTE ({a.n_ep} scènes, 48 plans de {a.hz} gestes joués pour de vrai) : plans qui touchent l'objet {np.mean(D_['touch']):.0%} | les plans diffèrent en vrai de {np.mean(D_['var']):.2f} px | "
