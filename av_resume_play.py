@@ -27,7 +27,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=30)
     p.add_argument("--steps", type=int, default=36); p.add_argument("--K", type=int, default=48); p.add_argument("--hz", type=int, default=12); p.add_argument("--lam", type=float, default=1.0); p.add_argument("--cost", default="fin"); p.add_argument("--keep", type=int, default=0)
     p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0)   # LOIN : --dmin 0.35 --dmax 0.5 (objet–but), --hmin 0.3 --hmax 0.5 (main–objet)
-    p.add_argument("--viz", default=""); p.add_argument("--viz_ep", default="0,1,2"); p.add_argument("--viz_every", type=int, default=8)   # VOIR LES PLANS : une planche par épisode et par façon
+    p.add_argument("--easy", default=""); p.add_argument("--viz", default=""); p.add_argument("--viz_ep", default="0,1,2"); p.add_argument("--viz_every", type=int, default=8)   # VOIR LES PLANS : une planche par épisode et par façon
     p.add_argument("--oracle", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--gifs", default=""); p.add_argument("--n_gif", type=int, default=3); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -53,6 +53,17 @@ def main():
     Xc, Yc = torch.cat(Xc), torch.cat(Yc); tr = torch.arange(len(Xc)) % 2 == 1; ft = ridge(Xc[tr], Yc[tr][:, None]); s_ = ft(Xc[~tr])[:, 0]; y_ = Yc[~tr] > 0
     log(f"   lecteur « contact » sur son vrai toucher (moitié jamais vue) : note moyenne avec contact {float(s_[y_].mean()):.2f}, sans contact {float(s_[~y_].mean()):.2f} | {time.time() - t_:.0f}s")
     contact = lambda r: ft(m.sh(r).view(-1, 3, d)[:, 1].cpu())[:, 0].to(dev)
+
+    fpos = None
+    if a.viz:                                    # INSTRUMENT pour les planches : lecteur fin résumé -> position de l'objet et de la main (appris avec les positions du monde : mesure seulement)
+        from av_resume_diag import mlp_fit; Xp, Yp = [], []
+        for c0 in range(8):
+            w0 = gen_world0(250, "0e", T, H, seed=888_000 + c0, nobj=(1, 1), **we); b = to_torch(to_np([w0]))
+            for i in (0, 125):
+                for wi in (0, 6, nI - 1):
+                    Z, S = enc({k_: x[i:i + 125] for k_, x in b.items()}, wi); Xp.append(m.read(Z, S).cpu()); Yp.append(torch.from_numpy(np.concatenate([w0["POS"][i:i + 125, wi:wi + n, 0].mean(1), w0["HAND"][i:i + 125, wi:wi + n].mean(1)], -1) * H).float())
+        Xp, Yp = torch.cat(Xp), torch.cat(Yp); ok = torch.isfinite(Yp).all(-1); trp = ok & (torch.arange(len(Xp)) % 8 != 0); tep = ok & ~trp; torch.set_grad_enabled(True); fpos = mlp_fit(Xp[trp], Yp[trp], dev, steps=3000); torch.set_grad_enabled(False)
+        e_ = fpos(Xp[tep]) - Yp[tep]; log(f"   lecteur de position (instrument, films jamais vus) : objet {float(e_[:, :2].norm(dim=-1).mean()):.2f} px, main {float(e_[:, 2:].norm(dim=-1).mean()):.2f} px | {time.time() - t_:.0f}s")
 
     def eye(env, blur=0):                        # résumé du PRÉSENT relu par l'œil : ses n dernières images en début de film, la suite figée (rien du futur)
         b1 = env.batch(env.t - n + 1)
@@ -89,33 +100,40 @@ def main():
     def withprev(cand, prev):                    # GARDER LA SUITE du plan choisi au geste précédent parmi les candidats (sinon un plan « pousser puis ramener » est oublié après son 1er geste)
         return cand if prev is None or not a.keep else np.concatenate([cand, np.concatenate([prev[1:], prev[-1:]])[None]])
     VZ = dict(on=False, j=0, rec=[])
-    def snap(env, cand, c, i):                   # INSTRUMENT (pour l'œil du user) : le trajet de la main de chaque plan (son bras : position + somme des gestes) ; chaque plan joué pour de vrai pour savoir lequel était le meilleur
+    def snap(env, cand, c, i, r):                   # INSTRUMENT (pour l'œil du user) : le trajet de la main de chaque plan (son bras : position + somme des gestes) ; chaque plan joué pour de vrai pour savoir lequel était le meilleur
         paths, tru, obj = [], [], None
         for q, cd in enumerate(cand):
             h = env.Hp.copy(); pa = [h.copy()]; e = copy.deepcopy(env); po = [e.P.copy()]
             for g in cd: h = env.place(h + np.clip(g, -VMAX, VMAX)); pa.append(h.copy()); e.step(g, render=False); po.append(e.P.copy())
             paths.append(np.stack(pa)); tru.append(e.dist())
             if q == i: obj = np.stack(po)
-        VZ["rec"].append(dict(j=VZ["j"], img=env.X[env.t].copy(), paths=np.stack(paths), c=np.asarray(c), i=i, best=int(np.argmin(tru)), obj=obj, g=env.g.copy(), d=env.dist() * H, gain=(env.dist() - np.array(tru)) * H))
+        im = fpos(torch.cat([r, roll(r, cand[i:i + 1])[0]]).cpu()).numpy() / H; e2 = copy.deepcopy(env)      # ce qu'il IMAGINE pour le plan choisi, pas à pas (lu par l'instrument) ; puis le plan joué pour de vrai et relu par l'œil : lecture du VRAI résumé d'arrivée
+        for g in cand[i]: e2.step(g)
+        rd = fpos(eye(e2)[0].cpu()).numpy()[0] / H
+        VZ["rec"].append(dict(im=im, rd=rd, hreal=np.stack([env.Hp] + [e2.HAND[t] for t in range(env.t + 1, e2.t + 1)]), j=VZ["j"], img=env.X[env.t].copy(), paths=np.stack(paths), c=np.asarray(c), i=i, best=int(np.argmin(tru)), obj=obj, g=env.g.copy(), d=env.dist() * H, gain=(env.dist() - np.array(tru)) * H))
     def planche(path, titre):
         import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
-        R_ = VZ["rec"]; n_ = len(R_); nc = -(-n_ // 2); fig, ax = plt.subplots(2, nc, figsize=(3.4 * nc, 7.4), squeeze=False)
+        R_ = VZ["rec"]; n_ = len(R_); nc = -(-n_ // 2); fig, ax = plt.subplots(2, nc, figsize=(3.6 * nc, 8.6), squeeze=False)
         for a_ in ax.flat: a_.axis("off")
         for a_, s_ in zip(ax.flat, R_):
             a_.imshow(np.clip(s_["img"], 0, 1), extent=(0, 1, 1, 0), interpolation="nearest"); rk = np.argsort(np.argsort(s_["c"])) / max(len(s_["c"]) - 1, 1)
-            for pa, r_ in zip(s_["paths"], rk): a_.plot(pa[:, 0], pa[:, 1], color=plt.cm.coolwarm(r_), lw=0.6, alpha=0.55)
-            pb = s_["paths"][s_["best"]]; a_.plot(pb[:, 0], pb[:, 1], color="lime", lw=2.2, ls="--"); pc = s_["paths"][s_["i"]]; a_.plot(pc[:, 0], pc[:, 1], color="yellow", lw=2.4)
-            a_.plot(s_["obj"][:, 0], s_["obj"][:, 1], color="cyan", lw=2.0); a_.plot(*s_["g"], marker="x", color="white", ms=9, mew=2); a_.set_xlim(0, 1); a_.set_ylim(1, 0)
-            a_.set_title(f"geste {s_['j']} | objet à {s_['d']:.1f} px du but\nson choix {s_['gain'][s_['i']]:+.1f} px, le vrai meilleur {s_['gain'][s_['best']]:+.1f}", fontsize=9)
-        fig.suptitle(titre + "\nfin = les plans essayés (bleu = bien notés par lui, rouge = mal notés) | JAUNE = le plan qu'il choisit | VERT pointillé = le plan qui était vraiment le meilleur | CYAN = où va l'objet si son plan est joué | croix = le but", fontsize=10)
-        fig.tight_layout(); fig.savefig(path, dpi=70, facecolor="black" if False else "white"); plt.close(fig); VZ["rec"] = []
+            for pa, r_ in zip(s_["paths"], rk): a_.plot(pa[:, 0], pa[:, 1], color=plt.cm.coolwarm(r_), lw=0.4, alpha=0.35)
+            pb = s_["paths"][s_["best"]]; a_.plot(pb[:, 0], pb[:, 1], color="lime", lw=1.4, ls=":")
+            a_.plot(s_["hreal"][:, 0], s_["hreal"][:, 1], color="yellow", lw=2.2); a_.plot(s_["obj"][:, 0], s_["obj"][:, 1], color="cyan", lw=2.2)
+            a_.plot(s_["im"][:, 2], s_["im"][:, 3], color="orange", lw=1.8, ls="--", marker=".", ms=4); a_.plot(s_["im"][:, 0], s_["im"][:, 1], color="magenta", lw=1.8, ls="--", marker=".", ms=4)
+            a_.plot(s_["rd"][0], s_["rd"][1], marker="+", color="magenta", ms=11, mew=2); a_.plot(s_["rd"][2], s_["rd"][3], marker="+", color="orange", ms=11, mew=2)
+            a_.plot(*s_["g"], marker="x", color="white", ms=9, mew=2); a_.set_xlim(0, 1); a_.set_ylim(1, 0)
+            a_.set_title(f"geste {s_['j']} | objet à {s_['d']:.1f} px du but\nson choix {s_['gain'][s_['i']]:+.1f} px, le vrai meilleur {s_['gain'][s_['best']]:+.1f}", fontsize=8)
+        fig.suptitle(titre + "\nPLAN CHOISI — en vrai : JAUNE = sa main, CYAN = l'objet | ce qu'il IMAGINE (pointillés, lus par l'instrument) : ORANGE = sa main, MAGENTA = l'objet"
+                     "\n+ = lecture de l'instrument sur le VRAI résumé d'arrivée (son erreur propre) | vert pointillé fin = main du plan vraiment le meilleur | traits fins = les autres plans | croix = le but", fontsize=9)
+        fig.tight_layout(rect=(0, 0, 1, 0.93)); fig.subplots_adjust(hspace=0.22); fig.savefig(path, dpi=70); plt.close(fig); VZ["rec"] = []
     def choose(env, rng, r, R, lam, cem, gh, prev):
         s_ = draw(rng, a.K); cand = withprev(expand(s_), prev); c = cost(r, R, goal(env, ends(env, cand, gh)), cand, lam)
         for _ in range(3 if cem else 0):
             el = s_[np.argsort(c[:a.K])[:8]]; s_ = np.concatenate([el, np.clip(el.mean(0) + np.maximum(el.std(0), 0.01) * rng.normal(0, 1, (a.K - 8, ns, 2)), -VMAX, VMAX)])
             cand = withprev(expand(s_), prev); c = cost(r, R, goal(env, ends(env, cand, gh)), cand, lam)
         i = int(np.argmin(c))
-        if VZ["on"] and VZ["j"] % a.viz_every == 0: snap(env, cand, c, i)
+        if VZ["on"] and VZ["j"] % a.viz_every == 0: snap(env, cand, c, i, r)
         return cand[i]
     def oracle(env, rng, prev):                  # mêmes règles : suite du plan précédent gardée, note = distance vraie (moyenne sur les pas du plan, ou à la fin)
         cand = withprev(expand(draw(rng, 24)), prev); ds = []
@@ -156,8 +174,8 @@ def main():
     RES = {k: [] for k in POL}
     for ep in range(a.n_ep):
         for nm, cf in POL.items():
-            env = Push0(ep, task=a.task, dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps); rng = np.random.default_rng(40_000 + ep)
-            for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
+            env = Push0(ep, task=a.task, dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, easy=a.easy or None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps); rng = np.random.default_rng(40_000 + ep)
+            for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.0 if a.easy else 0.03, 2), -VMAX, VMAX))   # test facile : main immobile avant de jouer (sinon elle quitte sa place derrière l'objet)
             t0 = env.t; D = [env.dist() * H]; r = R = None; G = []; prev = None
             if nm == next(iter(POL)): diag(env, np.random.default_rng(70_000 + ep))
             for j in range(a.steps):

@@ -45,7 +45,7 @@ class LocalReader(torch.nn.Module):
 
 class Push0:
     """un épisode de la tâche dans la PHYSIQUE du monde 0e (copie de gen_world0, 1 objet au repos, main R 0.07, bras limité)."""
-    def __init__(s, ep, a_sub=2, hum=0.15, dmin=0.12, dmax=0.22, fric=0.004, task="objet", blocks=False, damp=0.0, echo=0.0, L=None, shape_phys=False, obj_scale=1.0, hd=None):   # hd = (min, max) : distance main–objet au départ (None = près, comme avant)
+    def __init__(s, ep, a_sub=2, hum=0.15, dmin=0.12, dmax=0.22, fric=0.004, task="objet", blocks=False, damp=0.0, echo=0.0, L=None, shape_phys=False, obj_scale=1.0, hd=None, easy=None):   # hd = (min, max) : distance main–objet au départ (None = près, comme avant)
         s.task, s.blocks, s.bowl, s.shape_phys = task, blocks, task == "bol", shape_phys or task == "pusht"
         s.damp, s.echo, s.vib = damp, echo, np.zeros(2, np.float32)   # MÊME monde que le vécu (remarque user : pas de patinoire si le bébé a appris sur une table)                            # « main » : amener SA MAIN sur un point, pièce VIDE (idée user)
         rng = np.random.default_rng(10_000 + ep); s.rng = np.random.default_rng(20_000 + ep); s.a_sub, s.hum = a_sub, hum
@@ -64,6 +64,12 @@ class Push0:
         for _ in range(500):                                            # cible à 0.12–0.22 de l'objet, dans le champ et à portée
             a_ = rng.uniform(0, 2 * math.pi); s.g = (s.P + rng.uniform(dmin, dmax) * np.array([math.cos(a_), math.sin(a_)])).astype(np.float32)
             if np.all((s.g > s.rc + 0.02) & (s.g < 1 - s.rc - 0.02)) and np.linalg.norm(s.g - SHOULDER) < s.Lr - 0.05: break
+        if easy:                                                        # TEST FACILE (remarque user : objet collé au bord / à contourner = trop dur) : objet au MILIEU, loin des bords ; main « derriere » (alignée, il suffit de pousser), « cote » ou « devant » (à contourner)
+            r2 = np.random.default_rng(30_000 + ep); off = {"derriere": 0.0, "cote": math.pi / 2, "devant": math.pi}[easy]
+            for _ in range(5000):
+                s.P = r2.uniform(0.35, 0.65, 2).astype(np.float32); a_ = r2.uniform(0, 2 * math.pi); s.g = (s.P + r2.uniform(dmin, dmax) * np.array([math.cos(a_), math.sin(a_)])).astype(np.float32)
+                b_ = a_ + math.pi + off * r2.choice([-1.0, 1.0]); hh = s.P + (s.rc + s.Rh + r2.uniform(0.04, 0.10)) * np.array([math.cos(b_), math.sin(b_)]); s.Hp = s.place(hh)
+                if np.all((s.g > 0.15) & (s.g < 0.85)) and np.linalg.norm(s.g - SHOULDER) < s.Lr - 0.05 and np.linalg.norm(s.P - SHOULDER) < s.Lr - s.rc - 0.12 and np.linalg.norm(s.Hp - hh) < 1e-4: break
         s.touched = False
         if task.startswith("main"):                                     # pièce vide : l'objet est rangé loin (invisible, inerte)
             s.P = np.array([5.0, 5.0], np.float32); lo, hi = (0.35, 0.6) if task == "main_loin" else (0.15, 0.35)
