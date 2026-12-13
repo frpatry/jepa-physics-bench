@@ -55,7 +55,7 @@ def main():
     contact = lambda r: ft(m.sh(r).view(-1, 3, d)[:, 1].cpu())[:, 0].to(dev)
 
     fpos = None
-    if a.viz:                                    # INSTRUMENT pour les planches : lecteur fin résumé -> position de l'objet et de la main (appris avec les positions du monde : mesure seulement)
+    if True:                                     # INSTRUMENT pour les planches et pour la note de diagnostic P/Q : lecteur fin résumé -> position de l'objet et de la main (appris avec les positions du monde : mesure seulement)
         from av_resume_diag import mlp_fit; Xp, Yp = [], []
         for c0 in range(8):
             w0 = gen_world0(250, "0e", T, H, seed=888_000 + c0, nobj=(1, 1), **we); b = to_torch(to_np([w0]))
@@ -92,7 +92,12 @@ def main():
     def expand(s_): return np.repeat(np.clip(s_, -VMAX, VMAX), seg, 1)[:, :a.hz].astype(np.float32)
     def draw(rng, K): s_ = rng.normal(0, 0.06, (K, ns, 2)); s_[0] = 0; return s_
     z = lambda x: (x - x.mean()) / (x.std() + 1e-9)
+    PN = dict(on=False, g=None)                  # DIAGNOSTIC (pas une méthode) : note = distance au but de la position de l'objet LUE dans l'imaginé par l'instrument
     def cost(r, R, rg, cand, lam):
+        if PN["on"]:
+            im = roll(r.expand(len(cand), -1), cand); dd = (fpos(im.flatten(0, 1).cpu())[:, :2].view(len(cand), -1, 2) - torch.from_numpy(PN["g"]).float()).norm(dim=-1); c = (dd[:, -1] if a.cost == "fin" else dd.mean(1)).to(dev)
+            if lam > 0: c = z(c) - lam * z(contact(im.flatten(0, 1)).view(len(cand), -1).mean(1))
+            return c.cpu().numpy()
         im = roll(r.expand(len(cand), -1), cand); dg = lambda im_: (im_[:, -1] - rg).abs().mean(-1) if a.cost == "fin" else (im_ - rg[:, None]).abs().mean((1, 2)); c = dg(im)
         if R is not None: c = torch.stack([dg(roll(r_.expand(len(cand), -1), cand)) for r_ in R[:, None]]).mean(0)
         if lam > 0: c = z(c) - lam * z(contact(im.flatten(0, 1)).view(len(cand), -1).mean(1))
@@ -158,14 +163,15 @@ def main():
         if 0 < tch.sum() < len(tch): D_["auc"].append(auc(ct, tch))
         D_["same"].append(float(np.argmin(V["main du but où le plan l'amène"]) == np.argmin(V["main où le plan l'amène, 8 départs flous"])))
         for k_, c in V.items():
-            A = DG.setdefault(k_, dict(rho=[], rho_mv=[], gain=[], zero=[])); A["gain"].append(env.dist() * H - tru[int(np.argmin(c))]); A["zero"].append(float(np.argmin(c) == 0))
+            A = DG.setdefault(k_, dict(rho=[], rho_mv=[], gain=[], zero=[], pen=[])); A["gain"].append(env.dist() * H - tru[int(np.argmin(c))]); A["zero"].append(float(np.argmin(c) == 0))
+            if 3 <= tch.sum() <= len(tch) - 3: zc = (c - c.mean()) / (c.std() + 1e-9); A["pen"].append(float(zc[tch].mean() - zc[~tch].mean()))
             if tru.std() > 0.05: A["rho"].append(spearmanr(c, tru)[0])
             ix = np.where(mv >= 0.5)[0]
             if len(ix) >= 5 and tru[ix].std() > 0.3: A["rho_mv"].append(spearmanr(c[ix], tru[ix])[0])
 
     #        nom : (yeux tous les k gestes [0 = au début seulement], sentir, poids du contact, plans affinés, départs flous)
     POL = {"hasard": None, "Z ancienne base (main du but laissée où elle est = 1er essai)": (1, 0, 0.0, 0, 0, 0), "A base (yeux à chaque geste, main du but où le plan l'amène)": (1, 0, 0.0, 0, 0, 1), "B en sentant, yeux au début seulement": (0, 1, 0.0, 0, 0, 1),
-           "C en sentant + yeux tous les 4 gestes": (4, 1, 0.0, 0, 0, 1), "D base + boussole du contact": (1, 0, a.lam, 0, 0, 1), "E base + plans affinés": (1, 0, 0.0, 1, 0, 1), "F base + départs flous": (1, 0, 0.0, 0, 8, 1), "G tout (C + D + E)": (4, 1, a.lam, 1, 0, 1),
+           "C en sentant + yeux tous les 4 gestes": (4, 1, 0.0, 0, 0, 1), "D base + boussole du contact": (1, 0, a.lam, 0, 0, 1), "E base + plans affinés": (1, 0, 0.0, 1, 0, 1), "F base + départs flous": (1, 0, 0.0, 0, 8, 1), "G tout (C + D + E)": (4, 1, a.lam, 1, 0, 1), "P diagnostic : note = position de l'objet lue dans l'imaginé": (1, 0, 0.0, 0, 0, 1), "Q diagnostic : P + boussole du contact": (1, 0, a.lam, 0, 0, 1),
            "oracle de la recherche (vrai monde)": "oracle"}
     if not m.raw: POL = {k: x for k, x in POL.items() if not (isinstance(x, tuple) and x[1])}
     if not a.oracle: POL.pop("oracle de la recherche (vrai monde)")
@@ -184,6 +190,7 @@ def main():
                 else:
                     k_eye, feel, lam, cem, blur, gh = cf
                     if r is None or (k_eye and j % k_eye == 0): r, R = eye(env, blur)
+                    PN["on"] = nm[0] in "PQ"; PN["g"] = env.g * H
                     VZ["on"] = bool(a.viz) and str(ep) in a.viz_ep.split(","); VZ["j"] = j
                     prev = choose(env, rng, r, R, lam, cem, gh, prev); g = prev[0]
                 env.step(g); D.append(env.dist() * H); G.append(float(np.linalg.norm(g)) * H)
@@ -196,7 +203,7 @@ def main():
         if (ep + 1) % 5 == 0: log(f"   épisode {ep + 1}/{a.n_ep} | {time.time() - t_:.0f}s")
     D_ = DG.pop("_"); log(f"\n=== CONTRE-VÉRIFICATION AU 1er GESTE ({a.n_ep} scènes, 48 plans de {a.hz} gestes joués pour de vrai) : plans qui touchent l'objet {np.mean(D_['touch']):.0%} | les plans diffèrent en vrai de {np.mean(D_['var']):.2f} px | "
         f"contact annoncé (moyenne sur le plan) contre vrai contact : {np.mean(D_['auc']):.2f} (0.50 = hasard) | les départs flous choisissent le même plan que le départ net dans {np.mean(D_['same']):.0%} des scènes")
-    for k_, A in DG.items(): log(f"   {k_:>62s} | accord avec la vraie distance au but {np.mean(A['rho']):+.2f} ({len(A['rho'])} scènes), parmi les plans qui déplacent l'objet {np.mean(A['rho_mv']) if A['rho_mv'] else float('nan'):+.2f} ({len(A['rho_mv'])}) | plan choisi : gain {np.mean(A['gain']):+.2f} px, « ne rien faire » {np.mean(A['zero']):.0%}")
+    for k_, A in DG.items(): log(f"   {k_:>62s} | accord avec la vraie distance au but {np.mean(A['rho']):+.2f} ({len(A['rho'])} scènes), parmi les plans qui déplacent l'objet {np.mean(A['rho_mv']) if A['rho_mv'] else float('nan'):+.2f} ({len(A['rho_mv'])}) | plan choisi : gain {np.mean(A['gain']):+.2f} px, « ne rien faire » {np.mean(A['zero']):.0%} | LA NOTE PUNIT-ELLE LE CONTACT ? plans qui touchent − plans qui ne touchent pas : {np.mean(A['pen']) if A['pen'] else float('nan'):+.2f} écart-type de note (positif = touchés jugés pires ; {len(A['pen'])} scènes)")
     se = lambda x: float(np.std(x) / np.sqrt(len(x))); col = lambda nm, k: np.array([r[k] for r in RES[nm]], float)
     log(f"\n=== RÉSULTAT ({a.n_ep} épisodes identiques pour toutes les façons, {a.steps} gestes ; distance objet–but au départ {col('hasard', 'd0').mean():.1f} px ; ± = erreur standard)")
     log("    JOUE-T-IL AVEC L'OBJET ? puis le score. « mieux que le hasard » = différence épisode par épisode (appariée)")
