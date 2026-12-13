@@ -31,7 +31,7 @@ def auc(s, y):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--every", type=int, default=2000); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--every", type=int, default=2000); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -98,11 +98,16 @@ def main():
         return "suite", int(rng.integers(3, T - 2)), None, None
     while it < a.steps:
         while len(jobs) < 6: jobs.append(pool.apply_async(_gen, ((seed, wkw, T),))); seed += 1
-        w = jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"])
+        w = jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"]); senti = b["TOUCH"].abs().sum(-1) > 0
         for _ in range(a.reuse):
             perm = torch.randperm(n_)
             for i in range(0, n_ - a.bs + 1, a.bs):
-                ix = perm[i:i + a.bs]; kind, t0, e, nh = draw(); bb = {k_: x[ix] for k_, x in b.items()}
+                ix = perm[i:i + a.bs]; kind, t0, e, nh = draw()
+                if a.contact and kind != "suite":                    # seulement des films où il a senti un contact entre le début et l'image montrée
+                    el = torch.nonzero(senti[:, t0 + 1:e + 1].any(1))[:, 0]
+                    if len(el) < 8: kind, t0, e, nh = "suite", int(rng.integers(3, T - 2)), None, None
+                    else: ix = el[torch.randint(len(el), (a.bs,))]
+                bb = {k_: x[ix] for k_, x in b.items()}
                 with torch.no_grad(), ac(): tok, tokn, cmd = toks(bb); z = F.layer_norm(tgt(tok, allN.expand(a.bs, -1)).float(), (d,))
                 if kind == "suite":                                  # ancienne devinette : imagine la suite (tous les sens) avec tes gestes
                     ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; ci = torch.from_numpy(np.where(fr <= t0)[0]).to(dev).expand(a.bs, -1); ti = torch.from_numpy(ti0).to(dev).expand(a.bs, -1)
