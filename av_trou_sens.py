@@ -1,0 +1,125 @@
+"""
+FILM À TROU, 2e essai (13 déc. 2026, idées user) : il remplit le milieu AVEC SES SENS (bras, toucher, ouïe), pas les images. ŒIL GELÉ, copie de l'imagination.
+Devinette, sur le JEU LIBRE, sans étiquette (cibles = latents de son œil-cible sur le film vraiment vécu) :
+  variante A : début = 2 à 5 images AVEC sa main et tous ses sens ; plus tard = UNE image SANS sa main (la vue seulement)
+  variante B : début = UNE image SANS sa main + ses sens de cet instant ; plus tard = UNE image SANS sa main
+  à remplir   : son bras, son toucher, son ouïe de tout le milieu (jusqu'à l'image montrée) ; gestes du milieu = signal « inconnu » appris.
+Une part des tirages reste l'ancienne devinette « imagine la suite avec tes gestes ».
+MESURE tous les --every pas (instruments : sondes linéaires latent du bras -> main, latent du toucher -> contact, apprises sur de vrais latents d'autres films) :
+  films où l'objet A BOUGÉ entre le début et la fin : le bras rempli passe-t-il par l'objet ? le toucher rempli annonce-t-il le contact au bon moment ?
+  films où l'objet N'A PAS bougé : annonce-t-il un contact à tort ?
+  python av_trou_sens.py --ckpt .../bebe5loc_0e_70k.pt --out /kaggle/working/trou_sens.pt
+"""
+import argparse, copy, math, time, multiprocessing as mp
+import numpy as np, torch, torch.nn.functional as F
+import av_phase0
+from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H
+from av_world0 import gen_world0, VIEW
+from av_resume import ridge
+from av_trou_train import wrap
+
+
+def _gen(job):
+    seed, wkw, T = job; return to_np([gen_world0(256, "0e", T, H, seed=seed, nohand=True, **wkw)])
+
+
+def auc(s, y):
+    if y.all() or not y.any(): return float("nan")
+    r = s.argsort().argsort() + 1; n1 = int(y.sum()); n0 = len(y) - n1; return float((r[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def main():
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--every", type=int, default=2000); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
+    pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
+    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
+    baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
+    for q in list(baby.parameters()) + list(tgt.parameters()): q.requires_grad_(False)
+    P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); allN = torch.arange(N, device=dev)
+    VI = [torch.from_numpy(np.where((md == 0) & (fr == t))[0]).to(dev) for t in range(T)]
+    wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0))}
+    pred = wrap(baby.pred, d).to(dev).train(); opt = torch.optim.AdamW(pred.parameters(), a.lr, weight_decay=0.01)
+    sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(i, a.steps) / a.steps)))
+    scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
+    log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main")
+
+    def toks(bb):                                                    # jetons du film vécu, jetons du même film SANS sa main (vue), gestes
+        tok, cmd = to_tok0(bb, st, v, P_, dev); tokn, _ = to_tok0({**bb, "X": bb["XNH"]}, st, v, P_, dev); return tok, tokn, cmd
+    def mix(tok, tokn, frames):                                      # ces images-là sont montrées SANS sa main
+        t = tok.clone()
+        for f_ in frames: t[:, VI[f_]] = tokn[:, VI[f_]]
+        return t
+    def fill(tok, tokn, cmd, t0, e, nh):                             # -> latents remplis (ouïe, toucher, bras des images t0+1..e), indices des cibles
+        B = len(tok); cm = (fr <= t0) | ((md == 0) & (fr == e)); tg = (md != 0) & (fr > t0) & (fr <= e); ti0 = np.where(tg)[0]
+        ci = torch.from_numpy(np.where(cm)[0]).to(dev).expand(B, -1); ti = torch.from_numpy(ti0).to(dev).expand(B, -1)
+        with torch.no_grad(), ac(): ctx = baby.context(_gather(mix(tok, tokn, nh), ci), ci)
+        c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, t0 + 1:, :2] = 0; c3[:, t0 + 1:, 2] = 1
+        with ac(): pr = pred(ctx, ti, c3, ci)
+        return pr, ti, ti0
+
+    # ---- films de MESURE (un objet, jamais vus à l'entraînement) + sondes sur de vrais latents ----
+    EV, Xa, Ya, Xt, Yt = [], [], [], [], []; arm = nv + 2 * T + np.arange(T); tch = nv + T + np.arange(T)
+    for c0 in range(a.lots):
+        w0 = gen_world0(250, "0e", T, H, seed=444_000 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0])); ct = np.abs(w0["TOUCH"]).sum(-1) > 0
+        if c0 >= a.lots // 2: EV.append((b, w0["HAND"] * H, w0["POS"][:, :, 0] * H, ct)); continue
+        for i in range(0, 250, 50):
+            with torch.no_grad(), ac(): tok, _ = to_tok0({k_: x[i:i + 50] for k_, x in b.items()}, st, v, P_, dev); z = F.layer_norm(tgt(tok, allN.expand(len(tok), -1)).float(), (d,))
+            Xa.append(z[:, arm].flatten(0, 1).cpu()); Ya.append(torch.from_numpy((w0["HAND"][i:i + 50] * H).reshape(-1, 2)).float()); Xt.append(z[:, tch].flatten(0, 1).cpu()); Yt.append(torch.from_numpy(ct[i:i + 50].reshape(-1, 1)).float())
+    Xa, Ya, Xt, Yt = torch.cat(Xa), torch.cat(Ya), torch.cat(Xt), torch.cat(Yt); cut = len(Xa) * 4 // 5; fh = ridge(Xa[:cut], Ya[:cut]); ft = ridge(Xt[:cut], Yt[:cut])
+    HD = np.concatenate([x[1] for x in EV]); OB = np.concatenate([x[2] for x in EV]); CT = np.concatenate([x[3] for x in EV]); nrm = lambda q: np.linalg.norm(q, axis=-1)
+    log(f"sondes (instruments) sur de vrais latents jamais vus : bras -> main {float((fh(Xa[cut:]) - Ya[cut:]).norm(dim=-1).mean()):.2f} px ; toucher -> contact, accord {auc(ft(Xt[cut:])[:, 0].numpy(), Yt[cut:, 0].numpy() > 0.5):.2f} (1 = parfait) | {time.time() - t_:.0f}s")
+
+    def evalue(it):
+        pred.eval(); log(f"\n=== MESURE au pas {it} ({len(HD)} films jamais vus, dernière image montrée SANS sa main) | {time.time() - t_:.0f}s")
+        for nm, t0 in (("A début = images 0..3 avec sa main", 3), ("B début = 1 image sans sa main + ses sens", 0)):
+            e = T - 1; nh = [e] + ([0] if t0 == 0 else []); pos, tc = [], []
+            for b, _, _, _ in EV:
+                for i in range(0, 250, 50):
+                    with torch.no_grad():
+                        tok, tokn, cmd = toks({k_: x[i:i + 50] for k_, x in b.items()}); pr, _, ti0 = fill(tok, tokn, cmd, t0, e, nh); pr = pr.float().cpu(); B = len(pr)
+                        ma, mc = torch.from_numpy(md[ti0] == 3), torch.from_numpy(md[ti0] == 2); pos.append(fh(pr[:, ma].flatten(0, 1)).view(B, -1, 2).numpy()); tc.append(ft(pr[:, mc].flatten(0, 1)).view(B, -1).numpy())
+            pos, tc = np.concatenate(pos), np.concatenate(tc); g = slice(t0 + 1, T); hd, ob, ct = HD[:, g], OB[:, g], CT[:, g]; h0 = HD[:, t0:t0 + 1]
+            dob = nrm(OB[:, T - 1] - OB[:, t0]); app = lambda q: nrm(q - ob).min(1); dp, dt = pos[:, -1] - h0[:, 0], hd[:, -1] - h0[:, 0]
+            cos = (dp * dt).sum(-1) / (nrm(dp) * nrm(dt) + 1e-9); log(f"   {nm}")
+            for gn, m in (("objet A BOUGÉ (> 2 px)", dob > 2), ("objet N'A PAS bougé (< 0,3 px)", dob < 0.3)):
+                if m.sum() < 5: log(f"      {gn} : trop peu de films ({int(m.sum())})"); continue
+                log(f"      {gn}, {int(m.sum())} films : erreur sur la main {nrm(pos - hd)[m].mean():.2f} px (recopier {nrm(h0 - hd)[m].mean():.2f}) | plus petite distance main–objet : vraie {app(hd)[m].mean():.1f} px, remplie {app(pos)[m].mean():.1f}, recopier {app(np.repeat(h0, hd.shape[1], 1))[m].mean():.1f}"
+                    f" | trajet de la main : direction {np.nanmean(cos[m]):+.2f}, ampleur {nrm(dp)[m].mean() / max(nrm(dt)[m].mean(), 1e-6):.0%}"
+                    f" | contact : senti dans {ct[m].any(1).mean():.0%} des films, annoncé dans {(tc[m] > 0.5).any(1).mean():.0%} ; bon moment (accord image par image) {auc(tc[m].ravel(), ct[m].ravel()):.2f}")
+        pred.train()
+
+    evalue(0); jobs = []; seed = 70_000_000; it = 0; R = {}
+    def draw():
+        if rng.random() < a.share:
+            if rng.random() < 0.5: t0 = int(rng.integers(1, 5)); e = int(rng.integers(t0 + 4, T)); return "trou A", t0, e, [e]
+            e = int(rng.integers(4, T)); return "trou B", 0, e, [e, 0]
+        return "suite", int(rng.integers(3, T - 2)), None, None
+    while it < a.steps:
+        while len(jobs) < 6: jobs.append(pool.apply_async(_gen, ((seed, wkw, T),))); seed += 1
+        w = jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"])
+        for _ in range(a.reuse):
+            perm = torch.randperm(n_)
+            for i in range(0, n_ - a.bs + 1, a.bs):
+                ix = perm[i:i + a.bs]; kind, t0, e, nh = draw(); bb = {k_: x[ix] for k_, x in b.items()}
+                with torch.no_grad(), ac(): tok, tokn, cmd = toks(bb); z = F.layer_norm(tgt(tok, allN.expand(a.bs, -1)).float(), (d,))
+                if kind == "suite":                                  # ancienne devinette : imagine la suite (tous les sens) avec tes gestes
+                    ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; ci = torch.from_numpy(np.where(fr <= t0)[0]).to(dev).expand(a.bs, -1); ti = torch.from_numpy(ti0).to(dev).expand(a.bs, -1)
+                    with torch.no_grad(), ac(): ctx = baby.context(_gather(tok, ci), ci)
+                    with ac(): pr = pred(ctx, ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci)
+                else: pr, ti, ti0 = fill(tok, tokn, cmd, t0, e, nh)
+                er = (pr.float() - _gather(z, ti)).abs().mean(-1); mt = torch.from_numpy(md[ti0]).to(dev); per = {k_: er[:, mt == k_].mean() for k_ in range(4) if bool((mt == k_).any())}; loss = sum(per.values()) / len(per)   # chaque sens pèse autant
+                opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(pred.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step(); it += 1
+                R.setdefault(kind, []).append([float(per[k_].detach()) if k_ in per else float("nan") for k_ in range(4)])
+                if it % 500 == 0:
+                    log(f"   pas {it}/{a.steps} | " + " | ".join(f"{k_} : ouïe {np.nanmean(np.array(x)[:, 1]):.3f} toucher {np.nanmean(np.array(x)[:, 2]):.3f} bras {np.nanmean(np.array(x)[:, 3]):.3f}" for k_, x in sorted(R.items())) + f" | {time.time() - t_:.0f}s"); R = {}
+                if it % 1000 == 0 or it == a.steps: torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out)
+                if it % a.every == 0 or it == a.steps: evalue(it)
+                if it >= a.steps: break
+            if it >= a.steps: break
+    pool.terminate(); log(f"fini : {a.out} | total {time.time() - t_:.0f}s")
+
+
+if __name__ == "__main__":
+    main()
