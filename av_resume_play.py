@@ -25,7 +25,7 @@ from av_plan0 import Push0, VMAX, save_gif
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=30)
-    p.add_argument("--steps", type=int, default=36); p.add_argument("--K", type=int, default=48); p.add_argument("--hz", type=int, default=12); p.add_argument("--lam", type=float, default=1.0); p.add_argument("--cost", default="moyenne"); p.add_argument("--keep", type=int, default=1)
+    p.add_argument("--steps", type=int, default=36); p.add_argument("--K", type=int, default=48); p.add_argument("--hz", type=int, default=12); p.add_argument("--lam", type=float, default=1.0); p.add_argument("--cost", default="fin"); p.add_argument("--keep", type=int, default=0)
     p.add_argument("--oracle", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--gifs", default=""); p.add_argument("--n_gif", type=int, default=3); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
