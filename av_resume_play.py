@@ -26,6 +26,7 @@ from av_plan0 import Push0, VMAX, save_gif
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=30)
     p.add_argument("--steps", type=int, default=36); p.add_argument("--K", type=int, default=48); p.add_argument("--hz", type=int, default=12); p.add_argument("--lam", type=float, default=1.0); p.add_argument("--cost", default="fin"); p.add_argument("--keep", type=int, default=0)
+    p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0)   # LOIN : --dmin 0.35 --dmax 0.5 (objet–but), --hmin 0.3 --hmax 0.5 (main–objet)
     p.add_argument("--oracle", type=int, default=1); p.add_argument("--only", default=""); p.add_argument("--gifs", default=""); p.add_argument("--n_gif", type=int, default=3); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -131,7 +132,7 @@ def main():
     RES = {k: [] for k in POL}
     for ep in range(a.n_ep):
         for nm, cf in POL.items():
-            env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps); rng = np.random.default_rng(40_000 + ep)
+            env = Push0(ep, task=a.task, dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps); rng = np.random.default_rng(40_000 + ep)
             for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
             t0 = env.t; D = [env.dist() * H]; r = R = None; G = []; prev = None
             if nm == next(iter(POL)): diag(env, np.random.default_rng(70_000 + ep))
@@ -159,6 +160,10 @@ def main():
         f = col(nm, "fin"); dif = f - col("hasard", "fin")
         log(f"--- {nm}\n      touche l'objet dans {col(nm, 'any').mean():.0%} des épisodes (1er contact au geste {col(nm, 'first').mean():.0f}), y revient en 2e moitié {col(nm, 'second').mean():.0%}, gestes au contact {col(nm, 'touch').mean():.0%} | objet déplacé de {col(nm, 'path').mean():.1f} px en tout, "
             f"poussées qui le rapprochent du but {np.nanmean(col(nm, 'good')):.0%}\n      gestes « ne rien faire » {col(nm, 'still').mean():.0%}, geste moyen {col(nm, 'gmean').mean():.1f} px, main à la fin : à {col(nm, 'hand').mean():.1f} px de son départ, à {col(nm, 'hg').mean():.1f} px du centre du but\n      objet rapproché à la fin de {f.mean():+.2f} ± {se(f):.2f} px (meilleur moment {col(nm, 'best').mean():+.2f}) | rapproché de plus de 2 px : {(f > 2).mean():.0%} | éloigné de plus de 2 px : {(f < -2).mean():.0%} | mieux que le hasard : {dif.mean():+.2f} ± {se(dif):.2f} px")
+    log("\n=== EN GROS (bon, pas parfait) : part du chemin objet → but parcourue à la fin (1 = au but, 0 = rien, négatif = éloigné)")
+    for nm in POL:
+        fr = col(nm, "fin") / col(nm, "d0"); frb = col(nm, "best") / col(nm, "d0")
+        log(f"   {nm[:44]:>44s} | part du chemin {fr.mean():+.2f} ± {se(fr):.2f} (médiane {np.median(fr):+.2f}, meilleur moment {frb.mean():+.2f}) | épisodes rapprochés d'au moins un quart du chemin {(fr >= 0.25).mean():.0%}, de la moitié {(fr >= 0.5).mean():.0%} | éloignés d'un quart {(fr <= -0.25).mean():.0%} | arrive à moins de 3 px du but {((col(nm, 'd0') - col(nm, 'fin')) < 3).mean():.0%}")
     log(f"total {time.time() - t_:.0f}s")
 
 
