@@ -15,12 +15,12 @@ from av_trou_train import wrap
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=8); p.add_argument("--var", default="A", help="A : début = images 0..3 avec sa main ; B : début = 1 image SANS sa main + ses sens"); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
     pk = torch.load(a.pred, map_location=dev, weights_only=False); pred = wrap(baby.pred, d).to(dev); pred.load_state_dict(pk["pred"]); pred.eval()
-    P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); arm = nv + 2 * T + np.arange(T); t0, e = 3, T - 1
+    P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); arm = nv + 2 * T + np.arange(T); t0, e = (3 if a.var == "A" else 0), T - 1; V0 = torch.from_numpy(np.where((md == 0) & (fr == 0))[0]).to(dev)
     VE = torch.from_numpy(np.where((md == 0) & (fr == e))[0]).to(dev)
     wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0))}
     Xa, Ya, POS, HD, OB = [], [], {"VRAIE image de fin (sans main)": [], "SANS image de fin": [], "image de fin d'un AUTRE film": []}, [], []
@@ -34,6 +34,7 @@ def main():
             ti = torch.from_numpy(arm[t0 + 1:e + 1]).to(dev).expand(B, -1)
             for nm in POS:
                 end = nm != "SANS image de fin"; tm = tok.clone()
+                if a.var == "B": tm[:, V0] = tokn[:, V0]
                 if end: tm[:, VE] = (tokn.roll(1, 0) if "AUTRE" in nm else tokn)[:, VE]
                 ci = torch.from_numpy(np.where((fr <= t0) | (((md == 0) & (fr == e)) if end else False))[0]).to(dev).expand(B, -1)
                 with torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"): pr = pred(baby.context(_gather(tm, ci), ci), ti, c3, ci)
@@ -44,7 +45,7 @@ def main():
     dob = OB[:, e] - OB[:, t0]; mv = nrm(dob) > 2; du = dob / (nrm(dob)[:, None] + 1e-9); hd = HD[:, t0 + 1:]; ob = OB[:, t0 + 1:]
     def side(q):                                                     # main la plus proche de l'objet : de quel côté ? (+1 = derrière, là d'où il faut pousser)
         k = nrm(q - ob).argmin(1); r_ = np.arange(len(q)); rel = ob[r_, k] - q[r_, k]; return ((rel / (nrm(rel)[:, None] + 1e-9)) * du).sum(-1)
-    log(f"\n=== L'IMAGE DE FIN SANS MAIN GUIDE-T-ELLE SON BRAS ? ({int(mv.sum())} films jamais vus où l'objet a bougé de plus de 2 px ; imagination du pas {pk['it']})")
+    log(f"\n=== L'IMAGE DE FIN SANS MAIN GUIDE-T-ELLE SON BRAS ? (variante {a.var} ; {int(mv.sum())} films jamais vus où l'objet a bougé de plus de 2 px ; imagination du pas {pk['it']})")
     log(f"   {'ce qu il a vraiment fait':>34s} : côté de la poussée {side(hd)[mv].mean():+.2f} (+1 = pile derrière l'objet)")
     Q = {}
     for nm in POS:
