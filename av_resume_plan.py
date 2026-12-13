@@ -27,7 +27,7 @@ from av_plan0 import Push0, VMAX
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--res", required=True); p.add_argument("--task", default="objet"); p.add_argument("--n_ep", type=int, default=40)
-    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--check", type=int, default=0); p.add_argument("--n_chunk", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--task_scale", type=float, default=1.0); p.add_argument("--K", type=int, default=48); p.add_argument("--check", type=int, default=0); p.add_argument("--n_chunk", type=int, default=8); p.add_argument("--nofut", type=int, default=1); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T; av_plan0.T = T
@@ -58,7 +58,7 @@ def main():
         for c0 in range(8):
             w0 = gen_world0(250, "0e", T, H, seed=888_000 + c0, nobj=(1, 1), **{**we, "obj_scale": a.task_scale if c0 % 2 else float(wkw.get("obj_scale", 1.0))}); b = to_torch(to_np([w0]))
             for i in range(0, 250, 125):
-                for wi in ((0, 3, 6, 9, nI - 1) if a.check else (nI - 1,)):   # contrôle : lecteur appris à TOUS les moments du film (le résumé garde le moment)
+                for wi in ((0, 3, 6, 9, nI - 1) if a.check or a.nofut else (nI - 1,)):   # contrôle : lecteur appris à TOUS les moments du film (le résumé garde le moment)
                     Z, S = enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=wi); Xs.append(m.read(Z, S).cpu()); Ys.append(torch.from_numpy(w0["POS"][i:i + 125, wi:wi + n, 0].mean(1) * H).float())
     f_obj = mlp_fit(torch.cat(Xs), torch.cat(Ys), dev); torch.set_grad_enabled(False); log(f"   lecteur fin (instrument) prêt | {time.time() - t_:.0f}s")
 
@@ -74,7 +74,7 @@ def main():
 
     def score(env, cand, r0, R0=None):           # -> coûts par plan (plus bas = mieux) et vérité
         K, Hh = cand.shape[:2]; res = [play(env, c) for c in cand]; tru = np.array([r[1]["d"] for r in res])
-        Zg, _ = enc([goal_batch(env, r[1]["hand"]) for r in res]); rg = m.read(Zg, None)                                   # but vu yeux seuls, main là où le plan l'amène
+        Zg, _ = enc([goal_batch(env, r[1]["hand"]) for r in res], win=min(Hh, nI - 1) if a.nofut else None); rg = m.read(Zg, None)   # but vu (au moment où le plan finit) yeux seuls, main là où le plan l'amène
         Zt, St = enc([r[0].batch(r[0].t - T + 1) for r in res]); rt = m.read(Zt, St)                                       # VRAI résumé d'arrivée
         im = roll(r0.expand(K, -1), cand); gpx = torch.from_numpy(env.g * H).float(); dist = lambda r: (r - rg).abs().mean(-1).cpu().numpy(); pos = lambda r: (f_obj(r.cpu()) - gpx).norm(dim=-1).numpy()
         out = {"imaginé → but (résumé)": dist(im[:, -1]), "imaginé → but, moyenne sur les pas": (im - rg[:, None]).abs().mean((1, 2)).cpu().numpy(), "INSTRUMENT position sur l'imaginé": pos(im[:, -1]),
@@ -106,7 +106,13 @@ def main():
     for ep in range(a.n_ep):
         env = Push0(ep, task=a.task, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=T + 26, obj_scale=a.task_scale); rng = np.random.default_rng(40_000 + ep)
         for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.03, 2), -VMAX, VMAX))
-        Z0, S0 = enc([env.batch(0)]); r0 = m.read(Z0, S0); m.train(); R0 = [m.read(Z0, S0) for _ in range(8)]; m.eval(); d0 = env.dist() * H
+        if a.nofut:                              # DÉPART SANS FUTUR (comme la tête --nofut) : ses n dernières images vécues en début de film, la suite figée, sens à venir muets
+            b1 = env.batch(env.t - n + 1)
+            for k_ in ("X", "PROP"): b1[k_][:, n:] = b1[k_][:, n - 1:n]
+            b1["PROP"][:, n:, 2:] = 0; b1["TOUCH"][:, n:] = 0; b1["CMD"][:, n:] = 0; b1["A"] = b1["A"].clone(); b1["A"].view(1, T, -1)[:, n:] = 0
+            Z0, S0 = enc([b1], first=True)
+        else: Z0, S0 = enc([env.batch(0)])
+        r0 = m.read(Z0, S0); m.train(); R0 = [m.read(Z0, S0) for _ in range(8)]; m.eval(); d0 = env.dist() * H
         for nm, gen, long_ in MODES:
             cand = gen(rng); out, tru, res = score(env, cand, r0, R0 if long_ is True else None); A = ACC[nm]; disp, dg, mv = out.pop("_disp"), out.pop("_dg"), out.pop("_mv"); keep = np.ones(len(cand), bool)
             if long_ == "filtre":
