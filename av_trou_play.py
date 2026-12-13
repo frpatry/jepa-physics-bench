@@ -21,7 +21,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--n_ep", type=int, default=20); p.add_argument("--steps", type=int, default=48)
     p.add_argument("--var", default="A", help="A : début = 4 images vécues avec sa main ; B : début = 1 image sans sa main + ses sens"); p.add_argument("--e", type=int, default=15, help="image du film où l'on pose le but")
     p.add_argument("--n_exec", type=int, default=4, help="gestes exécutés avant de regarder et remplir de nouveau"); p.add_argument("--easy", default=""); p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22)
-    p.add_argument("--viz", default="", help="fichier image : une planche des premiers épisodes (une ligne par épisode : ce qu'il remplit à chaque fois qu'il regarde, puis tout l'épisode)"); p.add_argument("--viz_ep", type=int, default=4); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--task", default="objet", choices=["objet", "pusht"], help="pusht : amener le T sur une position ET une orientation (image du but = le T-but sans main ; jugé à la couverture)"); p.add_argument("--task_scale", type=float, default=1.0, help="taille de l'objet de la tâche (1 = taille normale)"); p.add_argument("--viz", default="", help="fichier image : une planche des premiers épisodes (une ligne par épisode : ce qu'il remplit à chaque fois qu'il regarde, puis tout l'épisode)"); p.add_argument("--viz_ep", type=int, default=4); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
@@ -40,7 +40,7 @@ def main():
     def fill(env, end):                                               # -> positions de son bras remplies pour les e - t0 images à venir (unités du monde)
         b = env.batch(env.t - t0); X = b["X"].clone()
         if a.var == "B": X[0, 0] = torch.from_numpy((env.XN[env.t] * 255).round().astype(np.uint8))
-        if end: X[0, e] = torch.from_numpy((env.frame(env.g, env.Hp, hand=False) * 255).round().astype(np.uint8))
+        if end: X[0, e] = torch.from_numpy((env.frame(env.g, env.Hp, ang=getattr(env, "g_ang", None) if a.task == "pusht" else None, hand=False) * 255).round().astype(np.uint8))
         tok, cmd = to_tok0({**b, "X": X}, st, v, P_, dev); cm = (fr <= t0) | (((md == 0) & (fr == e)) if end else False)
         ci = torch.from_numpy(np.where(cm)[0]).to(dev)[None]; ti = torch.from_numpy(arm[t0 + 1:e + 1]).to(dev)[None]
         c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, t0 + 1:, :2] = 0; c3[:, t0 + 1:, 2] = 1
@@ -50,27 +50,30 @@ def main():
     POL = {"hasard": None, "film à trou, image du but": True, "contrôle : film à trou SANS image du but": False}; RES = {k: [] for k in POL}; DET = {}
     for ep in range(a.n_ep):
         for nm, end in POL.items():
-            env = Push0(ep, task="objet", dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, easy=a.easy or None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps)
+            env = Push0(ep, task=a.task, obj_scale=a.task_scale, dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, easy=a.easy or None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps)
             rng = np.random.default_rng(40_000 + ep)
             for _ in range(T - 1): env.step(np.clip(rng.normal(0, 0.0 if a.easy else 0.03, 2), -VMAX, VMAX))
-            ts = env.t; D = [env.dist() * H]; plan, k = None, 0; LOGS = []
+            PT = a.task == "pusht"; dpos = lambda: float(np.linalg.norm(env.P - env.g)) * H; ts = env.t; D = [dpos()]; CV = [env.coverage() if PT else 0.0]; plan, k = None, 0; LOGS = []
             for j in range(a.steps):
                 if end is None: g = np.clip(rng.normal(0, 0.06, 2), -VMAX, VMAX).astype(np.float32)
                 else:
                     if plan is None or k >= min(a.n_exec, len(plan)):
                         plan, k = fill(env, end), 0; og = env.g - env.P; oh = env.P - env.Hp; pd = plan[min(a.n_exec, len(plan)) - 1] - env.Hp; u = lambda q: q / (np.linalg.norm(q) + 1e-9)
-                        LOGS.append(dict(j=j, t=env.t, img=env.X[env.t].copy(), hand=env.Hp.copy(), obj=env.P.copy(), plan=plan.copy(), d=env.dist() * H, side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H))
+                        LOGS.append(dict(j=j, t=env.t, img=env.X[env.t].copy(), hand=env.Hp.copy(), obj=env.P.copy(), plan=plan.copy(), d=dpos(), side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H))
                     g = np.clip(plan[k] - env.PROP[env.t, :2], -VMAX, VMAX).astype(np.float32); k += 1     # le geste qui mène son bras là où il l'a rempli
-                env.step(g); D.append(env.dist() * H)
+                env.step(g); D.append(dpos()); CV.append(env.coverage() if PT else 0.0)
             D = np.array(D); Pp = env.POS[ts:env.t + 1] * H; mvs = np.linalg.norm(np.diff(Pp, axis=0), axis=-1); tc = np.abs(env.TOUCH[ts + 1:env.t + 1]).sum(-1) > 0; push = mvs > 0.2
             if end: DET.setdefault(ep, (LOGS, env.HAND[ts:env.t + 1].copy(), env.POS[ts:env.t + 1].copy(), env.g.copy(), D))
-            RES[nm].append(dict(d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), any=tc.any(), touch=tc.mean(), path=mvs.sum(), good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan))
+            RES[nm].append(dict(cv0=CV[0], cvf=CV[-1], cvm=max(CV), ok=float(max(CV) >= 0.95), d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), any=tc.any(), touch=tc.mean(), path=mvs.sum(), good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan))
         if (ep + 1) % 5 == 0: log(f"   épisode {ep + 1}/{a.n_ep} | {time.time() - t_:.0f}s")
     m = lambda nm, k_: float(np.nanmean([r[k_] for r in RES[nm]]))
     log(f"\n=== L'OBJET ARRIVE-T-IL ? ({a.n_ep} épisodes × {a.steps} gestes, test {'« ' + a.easy + ' »' if a.easy else 'ordinaire'}, but à {m('hasard', 'd0'):.1f} px au départ)")
     for nm in POL:
         log(f"   {nm:>42s} : objet rapproché du but de {m(nm, 'fin'):+.1f} px à la fin ({m(nm, 'fin') / m(nm, 'd0'):+.0%} du chemin ; au mieux {m(nm, 'best'):+.1f} px) | épisodes où il se rapproche : {np.mean([r['fin'] > 1 for r in RES[nm]]):.0%}"
             f" | touche l'objet dans {m(nm, 'any'):.0%} des épisodes ({m(nm, 'touch'):.0%} des gestes) | objet déplacé de {m(nm, 'path'):.1f} px | poussées qui rapprochent : {m(nm, 'good'):.0%}")
+    if a.task == "pusht":
+        log("\n=== PUSH-T (jamais appris ; T de taille × %.1f) : part du T-but couverte par le T" % a.task_scale)
+        for nm in POL: log(f"   {nm:>42s} : couverture au départ {m(nm, 'cv0'):.0%} | à la fin {m(nm, 'cvf'):.0%} | au mieux dans l'épisode {m(nm, 'cvm'):.0%} | épisodes ≥ 95 % : {m(nm, 'ok'):.0%}")
     log("\n=== ÉPISODE PAR ÉPISODE (avec l'image du but) : à chaque fois qu'il regarde — distance objet–but | la main est-elle derrière l'objet (+1 = pile derrière, vu du but) | écart main–objet | le bras rempli part-il vers l'objet / dans le sens du but (+1 = oui) | longueur des 4 gestes remplis")
     for ep in sorted(DET)[:max(a.viz_ep, 6)]:
         LG = DET[ep][0]; log(f"   épisode {ep} :"); [log(f"      geste {x['j']:2d} : but à {x['d']:4.1f} px | derrière {x['side']:+.2f} | main–objet {x['gap']:4.1f} px | vers l'objet {x['toobj']:+.2f}, sens du but {x['togoal']:+.2f} | {x['amp']:.1f} px") for x in LG]
