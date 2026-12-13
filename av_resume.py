@@ -85,6 +85,8 @@ def main():
     p.add_argument("--senses", type=int, default=1, help="1 = le lecteur voit aussi ses trois sens du même moment")
     p.add_argument("--reg_w", type=float, default=1.0); p.add_argument("--sens_w", type=float, default=1.0); p.add_argument("--eye_w", type=float, default=1.0); p.add_argument("--live", type=float, default=0.5, help="part des lots joués EN SENTANT"); p.add_argument("--tau", type=float, default=0.1); p.add_argument("--D", type=int, default=512); p.add_argument("--M", type=int, default=4, help="nombre de regards"); p.add_argument("--cell_w", type=float, default=1.0)
     p.add_argument("--raw_feel", type=int, default=0, help="1 = jouer en sentant avec ses sens BRUTS du pas (ouïe, toucher, bras), sans passer par l'œil gelé")
+    p.add_argument("--init", type=str, default="", help="REPRISE : sauvegarde d'une tête (.pt) -> poids, horloge et numéro de pas repris (l'optimiseur repart à neuf, le calendrier du pas d'apprentissage est avancé)")
+    p.add_argument("--exam0", type=int, default=1); p.add_argument("--hours", type=float, default=0.0, help="arrêt propre (sauvegarde) au bout de tant d'heures ; 0 = jamais")
     p.add_argument("--nofut", type=int, default=0, help="1 = SANS FUITE DU FUTUR : le départ de l'imagination est résumé par un œil qui n'a vu que le passé (la suite du film est figée, sens muets)")
     p.add_argument("--seed", type=int, default=0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed)
@@ -165,9 +167,16 @@ def main():
                 else: line(nm, fo, dv, sel)
         m.to(dev); m.train()
 
-    exam("au pas 0 (avant tout entraînement : lecteur au hasard)")
-    S = Stream(0, a.bs, a.workers, 0.0, wkw=dict(wkw)); S.stage = "0e"; ma = None
-    for it in range(1, a.steps + 1):
+    it0 = 0
+    if a.init:
+        rk = torch.load(a.init, map_location=dev, weights_only=False); m.load_state_dict(rk["m"]); ckZ.copy_(rk["ckZ"].to(dev)); ckS.copy_(rk["ckS"].to(dev)); ckn[0] = 10 ** 6; it0 = int(rk["it"])
+        if "opt" in rk: opt.load_state_dict(rk["opt"])
+        for _ in range(it0): sch.step()
+        rng = np.random.default_rng(a.seed + it0); torch.manual_seed(a.seed + it0); log(f"   REPRISE de {a.init} au pas {it0}")
+    save = lambda it_: torch.save({"m": m.state_dict(), "cfg": dict(vars(a), d=d, npf=npf, raw=rawd), "it": it_, "ckpt": a.ckpt, "ckZ": ckZ.cpu(), "ckS": ckS.cpu(), "opt": opt.state_dict()}, a.out)
+    if a.exam0 and not it0: exam("au pas 0 (avant tout entraînement : lecteur au hasard)")
+    S = Stream(a.seed + it0, a.bs, a.workers, 0.0, wkw=dict(wkw)); S.stage = "0e"; ma = None
+    for it in range(it0 + 1, a.steps + 1):
         S.wkw["obj_scale"] = 1.0 if rng.random() < 0.5 else sc
         b1, b2 = S.next(), S.next(); b = {k_: torch.cat([b1[k_], b2[k_]]) for k_ in b1}; hc = b["TOUCH"].abs().sum((1, 2)) > 0
         ic, in_ = torch.where(hc)[0], torch.where(~hc)[0]; nc = min(len(ic), int(round(a.contact * a.bs))); pick = torch.cat([ic[torch.randperm(len(ic))[:nc]], in_[torch.randperm(len(in_))[:a.bs - nc]]])
@@ -191,7 +200,9 @@ def main():
         cur = np.array([float(lc.detach()), float(lr_.detach()), acc, float(ls.detach()), float(le.detach()), float(lx.detach())]); ma = cur if ma is None else 0.98 * ma + 0.02 * cur
         if it % 250 == 0: log(f"  pas {it:5d} | contraste {ma[0]:.3f} (hasard {np.log(nI):.2f}) | écart au vrai résumé {ma[1]:.4f} | bon moment de sa scène désigné parmi {nI} : {ma[2]:.0%} | sens annoncés {ma[3]:.3f} | yeux seuls {ma[4]:.4f} | cases redites {ma[5]:.4f} | {time.time() - t_:.0f}s")
         if it % a.eval_every == 0 or it == a.steps:
-            exam(f"au pas {it}"); torch.save({"m": m.state_dict(), "cfg": dict(vars(a), d=d, npf=npf, raw=rawd), "it": it, "ckpt": a.ckpt, "ckZ": ckZ.cpu(), "ckS": ckS.cpu()}, a.out)
+            save(it); exam(f"au pas {it}")
+        elif it % 500 == 0: save(it)
+        if a.hours > 0 and time.time() - t_ > a.hours * 3600: save(it); log(f"   ARRÊT PROPRE au pas {it} ({a.hours} h)"); break
     log(f"total {time.time() - t_:.0f}s -> {a.out}")
 
 
