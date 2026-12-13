@@ -31,7 +31,8 @@ def auc(s, y):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--every", type=int, default=2000); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--every", type=int, default=2000); p.add_argument("--vary", type=float, default=-1, help="part de gestes PLUS VARIÉS dans les films (segments droits, poussées courtes et fortes) ; -1 = monde du bébé"); p.add_argument("--p_out", type=float, default=-1, help="part des films où la table déborde du champ ; -1 = monde du bébé")
+    p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -39,12 +40,17 @@ def main():
     for q in list(baby.parameters()) + list(tgt.parameters()): q.requires_grad_(False)
     P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); allN = torch.arange(N, device=dev)
     VI = [torch.from_numpy(np.where((md == 0) & (fr == t))[0]).to(dev) for t in range(T)]
-    wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0))}
-    pred = wrap(baby.pred, d).to(dev).train(); opt = torch.optim.AdamW(pred.parameters(), a.lr, weight_decay=0.01)
+    wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}
+    if a.vary >= 0: wkw["vary"] = a.vary
+    if a.p_out >= 0: wkw["p_out"] = a.p_out
+    we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0))}
+    pred = wrap(baby.pred, d).to(dev).train()
+    if a.init: pred.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["pred"]); log(f"reprise de {a.init}")
+    opt = torch.optim.AdamW(pred.parameters(), a.lr, weight_decay=0.01)
     sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(i, a.steps) / a.steps)))
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     log(f"paramètres qui apprennent : imagination {sum(q.numel() for q in pred.parameters() if q.requires_grad) / 1e6:.2f} M")
-    log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main")
+    log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main ; variante B {a.share_b:.0%} ; films sans contact {a.calme:.0%} ; monde {wkw}")
 
     def toks(bb):                                                    # jetons du film vécu, jetons du même film SANS sa main (vue), gestes
         tok, cmd = to_tok0(bb, st, v, P_, dev); tokn, _ = to_tok0({**bb, "X": bb["XNH"]}, st, v, P_, dev); return tok, tokn, cmd
@@ -94,7 +100,7 @@ def main():
     evalue(0); jobs = []; seed = 70_000_000; it = 0; R = {}
     def draw():
         if rng.random() < a.share:
-            if rng.random() < 0.5: t0 = int(rng.integers(1, 5)); e = int(rng.integers(t0 + 4, T)); return "trou A", t0, e, [e]
+            if rng.random() >= a.share_b: t0 = int(rng.integers(1, 5)); e = int(rng.integers(t0 + 4, T)); return "trou A", t0, e, [e]
             e = int(rng.integers(4, T)); return "trou B", 0, e, [e, 0]
         return "suite", int(rng.integers(3, T - 2)), None, None
     while it < a.steps:
@@ -105,7 +111,7 @@ def main():
             for i in range(0, n_ - a.bs + 1, a.bs):
                 ix = perm[i:i + a.bs]; kind, t0, e, nh = draw()
                 if a.contact and kind != "suite":                    # seulement des films où il a senti un contact entre le début et l'image montrée
-                    el = torch.nonzero(senti[:, t0 + 1:e + 1].any(1))[:, 0]
+                    ct_ = senti[:, t0 + 1:e + 1].any(1); el = torch.nonzero(~ct_ if rng.random() < a.calme else ct_)[:, 0]
                     if len(el) < 8: kind, t0, e, nh = "suite", int(rng.integers(3, T - 2)), None, None
                     else: ix = el[torch.randint(len(el), (a.bs,))]
                 bb = {k_: x[ix] for k_, x in b.items()}
