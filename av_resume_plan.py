@@ -99,6 +99,7 @@ def main():
              ("3 long terme, 8 gestes", lambda rng: plans(rng, a.K, 8), True), ("3 long terme, 12 gestes", lambda rng: plans(rng, a.K, 12), True),
              ("4 très long terme, 24 gestes (pour repère : 48 plans)", lambda rng: plans(rng, a.K, 24), True)]
     def rawsens(b): tok, _ = to_tok0(b, st, v, P_, dev); return torch.cat([tok[:, nv:nv + T], tok[:, nv + T:nv + 2 * T, :8], tok[:, nv + 2 * T:nv + 3 * T, :4]], -1)
+    if a.check == 3: return check3(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_)
     if a.check == 2: return check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_, rawsens)
     if a.check: return check(a, log, enc, roll, m, f_obj, goal_batch, play, plans, wkw, T, t_, n)
     ACC = {nm: {} for nm, _, _ in MODES}; AVG = []
@@ -268,6 +269,52 @@ def check2(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_, rawsens):
     log(f"   suite FIGÉE + ses gestes {float((Pf - Sk).abs().mean()):.3f} | suite FIGÉE + gestes d'un autre {float((Pa - Sk).abs().mean()):.3f} | suite VUE + ses gestes {float((Pv - Sk).abs().mean()):.3f} | recopier ses sens du départ {float((S0 - Sk).abs().mean()):.3f} | dire la moyenne {float((Sk - Sk.mean(0)).abs().mean()):.3f}")
     for j_, nm_ in enumerate(("ouïe", "toucher", "bras")): log(f"      {nm_:>8s} : figée + ses gestes {float((Pf[:, j_] - Sk[:, j_]).abs().mean()):.3f} | figée + gestes d'un autre {float((Pa[:, j_] - Sk[:, j_]).abs().mean()):.3f} | suite vue {float((Pv[:, j_] - Sk[:, j_]).abs().mean()):.3f} | recopier {float((S0[:, j_] - Sk[:, j_]).abs().mean()):.3f}")
     log(f"   CONTACT À VENIR (pas de contact au départ, {y.mean():.0%} en auront un) lu sur son toucher annoncé : vrai toucher {auc(ft(Sk[sel][:, 1])[:, 0].numpy(), y):.2f} | figée + ses gestes {auc(ft(Pf[sel][:, 1])[:, 0].numpy(), y):.2f} | figée + gestes d'un autre {auc(ft(Pa[sel][:, 1])[:, 0].numpy(), y):.2f} | suite vue + ses gestes {auc(ft(Pv[sel][:, 1])[:, 0].numpy(), y):.2f} (0.50 = hasard)")
+    log(f"total {time.time() - t_:.0f}s")
+
+
+def check3(a, log, enc, m, f_obj, we, wkw, T, n, nI, dev, t_):
+    """POURQUOI L'OBJET POUSSÉ GARDE ~50 % AVEC LES GESTES D'UN AUTRE (13 déc. 2026). Trois explications : (1) il « suit la main » même sans contact, (2) il comprend le contact
+    (les gestes de l'autre amènent parfois la main sur l'objet : le suivre est alors JUSTE, remarque user), (3) l'objet bougeait déjà au départ (élan, lisible sans les gestes).
+    Repère sans simulation : trajet de la main = position au présent + somme des gestes donnés ; distance minimale de ce trajet à l'objet (vérifié sur SES gestes : taux de vrai contact par tranche).
+    Deux lectures indépendantes de l'imaginé : déplacement de l'objet (lecteur fin) et contact annoncé (son toucher annoncé). Suite figée partout (rien du futur)."""
+    from av_resume import ridge
+    k = nI - 1; kw = {**we, "obj_scale": float(wkw.get("obj_scale", 1.0))}; nrm = lambda x: np.linalg.norm(x, axis=-1); Q = {}
+    def summ(b, wi): return torch.cat([m.read(*enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=wi)) for i in (0, 125)])
+    for c0 in range(a.n_chunk):
+        w0 = gen_world0(250, "0e", T, H, seed=999_000 + c0, nobj=(1, 1), **kw); b = to_torch(to_np([w0])); bf = {k_: x.clone() for k_, x in b.items()}
+        for k_ in ("X", "PROP"): bf[k_][:, n:] = bf[k_][:, n - 1:n]
+        bf["PROP"][:, n:, 2:] = 0; bf["TOUCH"][:, n:] = 0; bf["CMD"][:, n:] = 0; bf["A"].view(250, T, -1)[:, n:] = 0
+        cmd = b["CMD"].float().to(dev) / 0.05; pt = torch.roll(torch.arange(250), 7); pn = pt.numpy(); rF = summ(bf, 0); qF = f_obj(rF.cpu())
+        imO, imA = m.roll(rF, cmd, 0, k, n)[0][-1], m.roll(rF, cmd[pt.to(dev)], 0, k, n)[0][-1]
+        Sk = torch.cat([enc([{k_: x[i:i + 125] for k_, x in b.items()}], win=k)[1] for i in (0, 125)]).cpu(); d_ = Sk.size(-1)
+        C = w0["CMD"][:, n:] * H; hs = w0["HAND"][:, n - 1] * H; ob = w0["POS"][:, n - 1, 0] * H; TO = np.abs(w0["TOUCH"]).sum(-1) > 0
+        def path(c): pth = np.concatenate([hs[:, None], hs[:, None] + np.cumsum(c, 1)], 1); return nrm(pth - ob[:, None]).min(1), pth[:, -1] - hs
+        dmO, gO = path(C); dmA, gA = path(C[pn]); P = w0["POS"][:, :, 0] * H
+        V = dict(dmO=dmO, dmA=dmA, gO=gO, gA=gA, herr=nrm(hs + gO - w0["HAND"][:, T - 1] * H), dT=P[:, k:].mean(1) - P[:, :n].mean(1), mv0=nrm(P[:, n - 1] - P[:, 0]), c0=TO[:, :n].any(1), cf=TO[:, n:].any(1), ck=TO[:, k:].any(1),
+                 dO=(f_obj(imO.cpu()) - qF).numpy(), dA=(f_obj(imA.cpu()) - qF).numpy(), Sk=Sk[:, 1].numpy(), PO=m.sh(imO).view(-1, 3, d_)[:, 1].cpu().numpy(), PA=m.sh(imA).view(-1, 3, d_)[:, 1].cpu().numpy())
+        for k_, x in V.items(): Q.setdefault(k_, []).append(x)
+        log(f"   lot {c0 + 1}/{a.n_chunk} | {time.time() - t_:.0f}s")
+    Q = {k_: np.concatenate(x) for k_, x in Q.items()}; N = len(Q["dmO"]); ok = np.isfinite(Q["dT"]).all(-1) & np.isfinite(Q["dmO"]) & np.isfinite(Q["dmA"]); mvT = nrm(Q["dT"])
+    tr = np.arange(N) % 2 == 1; ft = ridge(torch.from_numpy(Q["Sk"][tr]), torch.from_numpy(Q["ck"][tr]).float()[:, None]); sc = lambda X: ft(torch.from_numpy(X))[:, 0].numpy(); sO, sA, sV = sc(Q["PO"]), sc(Q["PA"]), sc(Q["Sk"])
+    def along(Y, G, sel):                        # déplacement lu, projeté sur la direction du trajet de la main (px) ; trajets de plus de 2 px
+        s_ = sel & (nrm(G) > 2); return float((Y[s_] * G[s_] / nrm(G[s_])[:, None]).sum(-1).mean()) if s_.sum() >= 15 else float("nan")
+    def part(Y, sel): u = Q["dT"][sel] / (mvT[sel, None] + 1e-9); return float((Y[sel] * u).sum(-1).mean() / (mvT[sel].mean() + 1e-9)) if sel.sum() >= 15 else float("nan")
+    BIN = ((0, 4), (4, 7), (7, 11), (11, 99)); rest = ok & ~Q["c0"] & (Q["mv0"] < 0.5); mov = ok & (Q["mv0"] >= 1)
+    log(f"\n=== J. LE REPÈRE (trajet de la main = présent + somme des gestes) SUR SES GESTES, {N} films : écart à la vraie position finale de la main {Q['herr'].mean():.2f} px (médiane {np.median(Q['herr']):.2f})")
+    log(f"   départs « au repos » (pas de contact, objet immobile avant le présent) : {rest.sum()} | départs « objet déjà en mouvement » (≥ 1 px avant le présent) : {mov.sum()} | lecture du contact sur le VRAI toucher (note moyenne : contact {sV[~tr & Q['ck']].mean():.2f}, pas de contact {sV[~tr & ~Q['ck']].mean():.2f})")
+    log("\n=== K. DÉPARTS AU REPOS, par distance minimale du trajet de la main à l'objet. SES gestes : vérité connue. Gestes D'UN AUTRE : pas de vérité, on compare à la même tranche de SES gestes.")
+    for lo, hi in BIN:
+        so, sa = rest & (Q["dmO"] >= lo) & (Q["dmO"] < hi), rest & (Q["dmA"] >= lo) & (Q["dmA"] < hi)
+        log(f"   trajet à {lo}–{hi} px de l'objet | SES gestes n={so.sum():4d} : vrai contact {Q['cf'][so].mean():.0%}, objet vraiment déplacé (≥ 1 px) {(mvT[so] >= 1).mean():.0%}, vrai déplacement le long du trajet {along(Q['dT'], Q['gO'], so):+.2f} px, IMAGINÉ {along(Q['dO'], Q['gO'], so):+.2f} px, contact annoncé {sO[so & ~tr].mean():.2f}"
+            f" | GESTES D'UN AUTRE n={sa.sum():4d} : IMAGINÉ le long du trajet donné {along(Q['dA'], Q['gA'], sa):+.2f} px, contact annoncé {sA[sa & ~tr].mean():.2f}")
+    log("\n=== L. OBJET DÉJÀ EN MOUVEMENT AU DÉPART (élan) : part du VRAI déplacement retrouvée (100 % = parfait)")
+    for nm_, sel in (("tous", mov & (mvT >= 2)), ("gestes de l'autre LOIN de l'objet (> 11 px)", mov & (mvT >= 2) & (Q["dmA"] >= 11)), ("gestes de l'autre PRÈS de l'objet (< 7 px)", mov & (mvT >= 2) & (Q["dmA"] < 7))):
+        log(f"   {nm_:>46s}, n={sel.sum():4d}, vrai {mvT[sel].mean() if sel.any() else float('nan'):.2f} px | ses gestes {part(Q['dO'], sel):+.0%} | gestes d'un autre {part(Q['dA'], sel):+.0%}")
+    log("\n=== M. LES ~50 % DU CONTRÔLE 2 DÉCOMPOSÉS : objets vraiment déplacés de 4–8 px, part retrouvée avec les gestes d'un autre")
+    s48 = ok & (mvT >= 4) & (mvT < 8); cs = (Q["gA"] * Q["dT"]).sum(-1) / (nrm(Q["gA"]) * mvT + 1e-9)
+    for nm_, sel in (("tous (doit redonner le chiffre du contrôle 2)", s48), ("objet au repos au départ", s48 & rest), ("contact ou mouvement au départ", s48 & ~rest), ("main de l'autre dans le MÊME sens que le vrai déplacement (cos > 0.5)", s48 & (cs > 0.5)),
+                     ("main de l'autre en TRAVERS (|cos| < 0.5)", s48 & (np.abs(cs) <= 0.5)), ("main de l'autre à l'OPPOSÉ (cos < -0.5)", s48 & (cs < -0.5)), ("au repos + main de l'autre LOIN (> 11 px)", s48 & rest & (Q["dmA"] >= 11))):
+        log(f"   {nm_:>70s}, n={sel.sum():4d} | ses gestes {part(Q['dO'], sel):+.0%} | gestes d'un autre {part(Q['dA'], sel):+.0%}")
     log(f"total {time.time() - t_:.0f}s")
 
 
