@@ -40,6 +40,7 @@ def main():
     opt = torch.optim.AdamW(groups, weight_decay=0.01); allp = [q for g_ in groups for q in g_["params"]]
     sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(i, a.steps) / a.steps)))
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"); arm = nv + 2 * T + np.arange(T)
+    log(f"paramètres qui apprennent : imagination {sum(q.numel() for q in pred.parameters() if q.requires_grad) / 1e6:.2f} M")
     log(f"FILM À TROU, BRAS SEUL, image de fin AVEC sa main ; œil {'qui APPREND (copie)' if a.eye else 'GELÉ'} ; {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%}")
 
     def fill(tok, cmd, t0, e, end=True, known=False, grad=False):    # -> latents du bras remplis aux images t0+1..e (sauf e si son bras est montré : jamais ici), indices

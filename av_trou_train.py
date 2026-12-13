@@ -21,7 +21,9 @@ class EcUnk(nn.Module):                           # gestes (B, T, 3) : 2 nombres
 
 def wrap(pred, d):
     assert isinstance(pred, PredAC), "film à trou : écrit pour le prédicteur unique (PredAC)"
-    pred = copy.deepcopy(pred); pred.ec = EcUnk(pred.ec, d); return pred
+    pred = copy.deepcopy(pred); pred.ec = EcUnk(pred.ec, d)
+    for q in pred.parameters(): q.requires_grad_(True)             # ⚠ 13 déc. : la copie héritait du gel du bébé -> seul le signal « inconnu » apprenait (essais œil gelé du jour = nuls)
+    return pred
 
 
 def _gen(job):
