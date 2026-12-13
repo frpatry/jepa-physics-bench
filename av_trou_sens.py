@@ -31,7 +31,7 @@ def auc(s, y):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--every", type=int, default=2000); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--every", type=int, default=2000); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -115,7 +115,7 @@ def main():
                     with torch.no_grad(), ac(): ctx = baby.context(_gather(tok, ci), ci)
                     with ac(): pr = pred(ctx, ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci)
                 else: pr, ti, ti0 = fill(tok, tokn, cmd, t0, e, nh)
-                er = (pr.float() - _gather(z, ti)).abs().mean(-1); mt = torch.from_numpy(md[ti0]).to(dev); per = {k_: er[:, mt == k_].mean() for k_ in range(4) if bool((mt == k_).any())}; loss = sum(per.values()) / len(per)   # chaque sens pèse autant
+                er = (pr.float() - _gather(z, ti)).abs().mean(-1); mt = torch.from_numpy(md[ti0]).to(dev); per = {k_: er[:, mt == k_].mean() for k_ in range(4) if bool((mt == k_).any())}; SW = [1.0] + [float(x) for x in a.sens_w.split(",")]; loss = sum(per.values()) / len(per) if kind == "suite" else sum(SW[k_] * x for k_, x in per.items()) / sum(SW[k_] for k_ in per)
                 opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(pred.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step(); it += 1
                 R.setdefault(kind, []).append([float(per[k_].detach()) if k_ in per else float("nan") for k_ in range(4)])
                 if it % 500 == 0:
