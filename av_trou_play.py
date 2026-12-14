@@ -21,7 +21,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--n_ep", type=int, default=20); p.add_argument("--steps", type=int, default=48)
     p.add_argument("--var", default="A", help="A : début = 4 images vécues avec sa main ; B : début = 1 image sans sa main + ses sens"); p.add_argument("--e", type=int, default=15, help="image du film où l'on pose le but")
     p.add_argument("--n_exec", type=int, default=4, help="gestes exécutés avant de regarder et remplir de nouveau"); p.add_argument("--easy", default=""); p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22)
-    p.add_argument("--task", default="objet", choices=["objet", "pusht"], help="pusht : amener le T sur une position ET une orientation (image du but = le T-but sans main ; jugé à la couverture)"); p.add_argument("--task_scale", type=float, default=1.0, help="taille de l'objet de la tâche (1 = taille normale)"); p.add_argument("--mur", type=float, default=0.0, help="ne garder que les épisodes où l'objet ET le but sont à plus de --mur (unités du monde) de tous les murs"); p.add_argument("--meme", type=int, default=0, help="1 : ajoute le cas « image du but = l'image de maintenant (sans main) » : part-il quand même pousser ?"); p.add_argument("--gif", default="", help="dossier : un GIF par épisode (les --viz_ep premiers, avec l'image du but)"); p.add_argument("--viz", default="", help="fichier image : une planche des premiers épisodes (une ligne par épisode : ce qu'il remplit à chaque fois qu'il regarde, puis tout l'épisode)"); p.add_argument("--viz_ep", type=int, default=4); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--task", default="objet", choices=["objet", "pusht"], help="pusht : amener le T sur une position ET une orientation (image du but = le T-but sans main ; jugé à la couverture)"); p.add_argument("--task_scale", type=float, default=1.0, help="taille de l'objet de la tâche (1 = taille normale)"); p.add_argument("--mur", type=float, default=0.0, help="ne garder que les épisodes où l'objet ET le but sont à plus de --mur (unités du monde) de tous les murs"); p.add_argument("--meme", type=int, default=0, help="1 : ajoute le cas « image du but = l'image de maintenant (sans main) » : part-il quand même pousser ?"); p.add_argument("--dump", default="", help="fichier .png : les images RÉELLEMENT données au réseau aux 5 premiers regards (image 0, image du but) à côté de la vraie scène"); p.add_argument("--gif", default="", help="dossier : un GIF par épisode (les --viz_ep premiers, avec l'image du but)"); p.add_argument("--viz", default="", help="fichier image : une planche des premiers épisodes (une ligne par épisode : ce qu'il remplit à chaque fois qu'il regarde, puis tout l'épisode)"); p.add_argument("--viz_ep", type=int, default=4); p.add_argument("--hmin", type=float, default=0.0); p.add_argument("--hmax", type=float, default=0.0); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
@@ -37,11 +37,13 @@ def main():
     Xa, Ya = torch.cat(Xa), torch.cat(Ya); cut = len(Xa) * 4 // 5; fh = ridge(Xa[:cut], Ya[:cut]); t0 = 3 if a.var == "A" else 0; e = a.e
     log(f"JOUER AVEC LE FILM À TROU (imagination du pas {pk['it']}) : variante {a.var}, but posé à l'image {e} du film, {a.n_exec} gestes puis il regarde de nouveau ; lecteur de son sens du bras : {float((fh(Xa[cut:]) - Ya[cut:]).norm(dim=-1).mean()) * H:.2f} px | {time.time() - t_:.0f}s")
 
+    FED = []
     def fill(env, end):                                               # -> positions de son bras remplies pour les e - t0 images à venir (unités du monde)
         b = env.batch(env.t - t0); X = b["X"].clone()
         if a.var == "B": X[0, 0] = torch.from_numpy((env.XN[env.t] * 255).round().astype(np.uint8))
         if end == "meme": X[0, e] = torch.from_numpy((env.XN[env.t] * 255).round().astype(np.uint8))
         elif end: X[0, e] = torch.from_numpy((env.frame(env.g, env.Hp, ang=getattr(env, "g_ang", None) if a.task == "pusht" else None, hand=False) * 255).round().astype(np.uint8))
+        if a.dump and end is True and len(FED) < 5: FED.append((X[0, 0].numpy().copy(), X[0, e].numpy().copy(), env.X[env.t].copy(), env.t, float(np.linalg.norm(env.P - env.g)) * H, float(X[0, 1:e].float().abs().max())))
         tok, cmd = to_tok0({**b, "X": X}, st, v, P_, dev); cm = (fr <= t0) | (((md == 0) & (fr == e)) if end else False)
         ci = torch.from_numpy(np.where(cm)[0]).to(dev)[None]; ti = torch.from_numpy(arm[t0 + 1:e + 1]).to(dev)[None]
         c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, t0 + 1:, :2] = 0; c3[:, t0 + 1:, 2] = 1
@@ -97,6 +99,13 @@ def main():
     AL = [x for ep in DET for x in DET[ep][0]]; beh = [x for x in AL if x["side"] > 0.7]; oth = [x for x in AL if x["side"] <= 0.7]
     for nm_, L_ in (("main DERRIÈRE l'objet", beh), ("main ailleurs", oth)):
         if L_: log(f"   {nm_} ({len(L_)} regards) : le bras rempli part vers l'objet {np.mean([x['toobj'] for x in L_]):+.2f}, dans le sens du but {np.mean([x['togoal'] for x in L_]):+.2f}, longueur {np.mean([x['amp'] for x in L_]):.1f} px")
+    if a.dump and FED:
+        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(3, len(FED), figsize=(2.4 * len(FED), 7.6), squeeze=False)
+        for j, (x0, xe, xr, t_, d_, mx) in enumerate(FED):
+            for r, (im, ti_) in enumerate(((xr, f"regard {j} (t={t_}) : la vraie scene\nobjet a {d_:.1f} px du but"), (x0, "image 0 DONNEE\n(sans main)"), (xe, f"image 15 DONNEE (le but)\nimages 1-14 : max {mx:.0f}"))):
+                ax[r, j].imshow(np.clip(im.astype(np.float32) / (255 if im.max() > 1.5 else 1), 0, 1)); ax[r, j].set_title(ti_, fontsize=7); ax[r, j].axis("off")
+        fig.tight_layout(); fig.savefig(a.dump, dpi=80); log(f"images données : {a.dump}")
     if a.viz:
         import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
         eps = sorted(DET)[:a.viz_ep]; nc = 7; fig, ax = plt.subplots(len(eps), nc, figsize=(2.0 * nc, 2.05 * len(eps)), squeeze=False)
