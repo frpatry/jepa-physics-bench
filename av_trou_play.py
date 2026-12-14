@@ -88,6 +88,7 @@ def main():
     log("\n=== ÉPISODE PAR ÉPISODE (avec l'image du but) : à chaque fois qu'il regarde — distance objet–but | la main est-elle derrière l'objet (+1 = pile derrière, vu du but) | écart main–objet | le bras rempli part-il vers l'objet / dans le sens du but (+1 = oui) | longueur des 4 gestes remplis")
     for ep in sorted(DET)[:max(a.viz_ep, 6)]:
         LG = DET[ep][0]; log(f"   épisode {ep} :"); [log(f"      geste {x['j']:2d} : but à {x['d']:4.1f} px | derrière {x['side']:+.2f} | main–objet {x['gap']:4.1f} px | vers l'objet {x['toobj']:+.2f}, sens du but {x['togoal']:+.2f} | {x['amp']:.1f} px") for x in LG]
+        if a.n_exec >= 8: [log(f"      AUTOPSIE geste {x['j']:2d} : main ({x['hand'][0] * H:.1f}, {x['hand'][1] * H:.1f}) | objet ({x['obj'][0] * H:.1f}, {x['obj'][1] * H:.1f}) | but ({DET[ep][3][0] * H:.1f}, {DET[ep][3][1] * H:.1f}) | les {len(x['plan'])} positions remplies : " + " ".join(f"({q[0] * H:.1f},{q[1] * H:.1f})" for q in x['plan'])) for x in LG]
     AL = [x for ep in DET for x in DET[ep][0]]; beh = [x for x in AL if x["side"] > 0.7]; oth = [x for x in AL if x["side"] <= 0.7]
     for nm_, L_ in (("main DERRIÈRE l'objet", beh), ("main ailleurs", oth)):
         if L_: log(f"   {nm_} ({len(L_)} regards) : le bras rempli part vers l'objet {np.mean([x['toobj'] for x in L_]):+.2f}, dans le sens du but {np.mean([x['togoal'] for x in L_]):+.2f}, longueur {np.mean([x['amp'] for x in L_]):.1f} px")
