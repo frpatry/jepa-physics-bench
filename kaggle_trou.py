@@ -10,7 +10,8 @@ sh("pip -q install git+https://github.com/rbalestr-lab/lejepa && echo LEJEPA OK;
 eye = glob.glob("/kaggle/input/**/bebe5loc_0e_70k.pt", recursive=True)[0]; print(f"ŒIL {eye}", flush=True)
 sh(f"cd {REPO} && python -u av_contour_diag.py --ckpt {eye} --vary 0.5 --contour 0.5 --n 1000 --out {D}/contour.png 2>&1 | grep --line-buffered -v Warn | tee {D}/contour.log")
 sh(f"cd {REPO} && timeout 9h python -u av_trou_sens.py --ckpt {eye} --out {D}/{NOM}.pt --steps {STEPS} --every 5000 {ARGS} 2>&1 | grep --line-buffered -v Warn | tee {D}/{NOM}.log")
-for L in ("derriere", "cote", "devant"):
-    for nx in (15, 4):
-        sh(f"cd {REPO} && python -u av_trou_play.py --ckpt {eye} --pred {D}/{NOM}.pt --var B --easy {L} --n_ep 40 --steps 120 --mur 0.3 --n_exec {nx} --meme 1 --viz_ep 6 --viz {D}/jeu_{L}_{nx}.png --gif {D}/gif_{L}_{nx} 2>&1 | grep --line-buffered -v Warn | tee {D}/jeu_{L}_{nx}.log | head -40")
+for L in ("derriere", "cote", "devant"):                            # jeu d'objet : regard tous les 4 gestes (15 gestes par plan = pire, mesuré le 14 déc.)
+    sh(f"cd {REPO} && python -u av_trou_play.py --ckpt {eye} --pred {D}/{NOM}.pt --var B --easy {L} --n_ep 40 --steps 120 --mur 0.3 --n_exec 4 --meme 1 --viz_ep 6 --viz {D}/jeu_{L}_4.png --gif {D}/gif_{L}_4 2>&1 | grep --line-buffered -v Warn | tee {D}/jeu_{L}_4.log | tail -5")
+for nom, o in (("pusht", ""), ("pusht_loin", "--mur 0.3")):         # Push-T (jamais appris), T de taille normale
+    sh(f"cd {REPO} && python -u av_trou_play.py --ckpt {eye} --pred {D}/{NOM}.pt --var B --task pusht --n_ep 40 --steps 200 --n_exec 4 {o} --meme 1 --viz_ep 6 --viz {D}/{nom}.png --gif {D}/gif_{nom} 2>&1 | grep --line-buffered -v Warn | tee {D}/{nom}.log | tail -5")
 sh(f"ls -la {D}")
