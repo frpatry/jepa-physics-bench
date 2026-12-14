@@ -126,7 +126,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     un objet qu'il voit, sans réaction au contact), et cette part de ses poussées nées d'un contact sont COURTES (2–5 pas) et jusqu'à la vitesse maximale.
     vary = 0 : monde inchangé (mêmes tirages).
     contour (0..1) : JEU AVEC CONTOURNEMENT (13 déc. 2026, accord user ; film à trou : main du mauvais côté -> il va droit sur l'objet, il n'a jamais vu « faire le tour
-    puis pousser ») — cette part de ses gestes (s'il regarde) : il choisit un objet qu'il voit et un CÔTÉ AU HASARD, en fait le tour sans le toucher (1.6 à 3.2 px par
+    puis pousser ») — cette part de ses films COMMENCE ainsi, et cette part de ses gestes suivants aussi (s'il regarde) : il choisit un objet (celui qu'il touche, sinon un qu'il voit) et un AUTRE CÔTÉ au hasard (à plus d'un quart de tour), en fait le tour sans le toucher (1.6 à 3.2 px par
     image), puis pousse vers lui 3 à 9 images (lent comme vif). Aucun but, aucune étiquette : un côté tiré au hasard. contour = 0 : monde inchangé (mêmes tirages)."""
     cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3
     if cf["nobj"][1] == 0 and nobj is None: push = 0.0             # étapes sans objet (bras, mains, mobile) : babillage inchangé
@@ -207,6 +207,9 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
             return "pousse", np.array([math.cos(a_), math.sin(a_)]), int(rng.integers(8, 17)), float(np.exp(rng.uniform(math.log(lo_), math.log(hi_)))), (float(rng.normal(0, 0.06)) if rng.random() < 0.4 else 0.0)
         if adj is not None:                                          # il démarre contre un objet : 6 fois sur 10 il pousse VERS lui (s'il regarde), sinon ailleurs
             d_ = P[adj] - Hp; mode, dirv, left, spd, turn = stroke(math.atan2(d_[1], d_[0]) + rng.normal(0, 0.3) if (not blind and rng.random() < 0.6) else rng.uniform(0, 2 * math.pi))
+        if contour > 0 and N > 0 and not blind and rng.random() < contour:   # JEU AVEC CONTOURNEMENT : ce film COMMENCE par le tour d'un objet (celui qu'il touche, sinon un qu'il voit), vers un AUTRE côté tiré au hasard
+            ck_ = adj if adj is not None else int(rng.integers(N)); r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(0.5 * math.pi, 1.5 * math.pi))
+            cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05)); mode, spd, left, turn = "contourne", float(rng.uniform(0.06, vmax)), 40, 0.0
         pg = 0.35 if stage == "0c" else 0.15                         # 0c : plus de gigotage (les coups de pied du mobile)
         for t in range(T):
             if t > 0:
@@ -226,8 +229,8 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                             d_ = P[int(rng.integers(N))] - Hp; a_ = math.atan2(d_[1], d_[0]) + rng.normal(0, 0.4); dirv = np.array([math.cos(a_), math.sin(a_)])
                         stk, pseg, mode, spd, left = True, True, "direction", sp_, 4
                     if contour > 0 and N > 0 and not blind and not stk and rng.random() < contour:   # JEU AVEC CONTOURNEMENT : un objet qu'il voit, un côté au hasard
-                        ck_ = int(rng.integers(N)); cphi = float(rng.uniform(0, 2 * math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
-                        stk, pseg, mode, spd, left = True, False, "contourne", float(rng.uniform(0.05, vmax)), 40
+                        ck_ = int(rng.integers(N)); r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(0.5 * math.pi, 1.5 * math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
+                        stk, pseg, mode, spd, left = True, False, "contourne", float(rng.uniform(0.06, vmax)), 40
                     if stk: pass
                     elif circ > 0 and lastd is not None and rng.random() < 0.1:   # il rejoue un geste récent, SANS contact (rejouer ≠ contact)
                         mode, dirv, rb = "rejoue", lastd, int(rng.integers(1, 3)); left = rb + int(rng.integers(2, 5)); spd = max(spd, 0.03); CIRC[i, t] = 2
