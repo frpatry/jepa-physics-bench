@@ -28,7 +28,7 @@ def main():
     ZT = {f: [] for f in [0] + FS + [e]}; ZP = {(c, f): [] for c in CAS for f in FS}; Z0N = []; PO, HA = [], []
     log(f"L'OBJET DANS LE FILM REMPLI (imagination du pas {pk['it']}) : variante B, but à l'image {e}, cases demandées aux images {FS} | {time.time() - t_:.0f}s")
     for c0 in range(a.lots):
-        w0 = gen_world0(250, "0e", T, H, seed=444_500 + c0, nobj=(1, 1), **we); b = to_torch(to_np([w0])); PO.append(torch.from_numpy(w0["POS"][:, :, 0] * H).float()); HA.append(torch.from_numpy(w0["HAND"] * H).float())
+        w0 = gen_world0(250, "0e", T, H, seed=444_500 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0])); PO.append(torch.from_numpy(w0["POS"][:, :, 0] * H).float()); HA.append(torch.from_numpy(w0["HAND"] * H).float())
         for i in range(0, 250, 50):
             bb = {k_: x[i:i + 50] for k_, x in b.items()}; tok, cmd = to_tok0(bb, st, v, P_, dev); tokn, _ = to_tok0({**bb, "X": bb["XNH"]}, st, v, P_, dev); B = len(tok); allN = torch.arange(N, device=dev).expand(B, -1)
             tm = tok.clone()
