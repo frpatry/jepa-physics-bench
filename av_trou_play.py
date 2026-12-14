@@ -50,7 +50,7 @@ def main():
         with torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"): pr = pred(baby.context(_gather(tok, ci), ci), ti, c3, ci)
         return fh(pr[0].float().cpu()).numpy()
 
-    POL = {"hasard": None, "film à trou, image du but": True, "contrôle : film à trou SANS image du but": False}; POL.update({"but = l'image de MAINTENANT (rien à faire)": "meme"} if a.meme else {}); RES = {k: [] for k in POL}; DET = {}; PL = {k: [] for k in POL}
+    POL = {"hasard": None, "film à trou, image du but": True, "contrôle : film à trou SANS image du but": False}; POL.update({"but = l'image de MAINTENANT (rien à faire)": "meme"} if a.meme else {}); RES = {k: [] for k in POL}; TL = {}; DET = {}; PL = {k: [] for k in POL}
     mk = lambda ep: Push0(ep, task=a.task, obj_scale=a.task_scale, dmin=a.dmin, dmax=a.dmax, hd=(a.hmin, a.hmax) if a.hmax > 0 else None, easy=a.easy or None, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=2 * T + a.steps * (1 + a.pause))
     EPS = []; c_ = 0
     while len(EPS) < a.n_ep and c_ < 5000:
@@ -83,6 +83,7 @@ def main():
             if end is True and a.gif and ie < a.viz_ep:
                 import os; os.makedirs(a.gif, exist_ok=True); save_gif(env, ts, f"{a.gif}/ep{ep}.gif", f"film a trou | ep. {ep} | but {D[0]:.1f} -> {D[-1]:.1f} px (min {D.min():.1f})", max_frames=a.steps + 1, cov=PT)
             if end is True: DET.setdefault(ep, (LOGS, env.HAND[ts:env.t + 1].copy(), env.POS[ts:env.t + 1].copy(), env.g.copy(), D))
+            Hm = np.linalg.norm(np.diff(env.HAND[ts:env.t + 1] * H, axis=0), axis=-1); n_ = min(len(Hm), len(mvs), len(tc), len(D) - 1); TL.setdefault(nm, []).append(np.stack([Hm[:n_], mvs[:n_], tc[:n_].astype(np.float32), D[1:n_ + 1], np.array(CV[1:n_ + 1], np.float32)]))   # AU FIL DU TEMPS : main, objet, contact, distance, couverture, geste par geste
             RES[nm].append(dict(cv0=CV[0], cvf=CV[-1], cvm=max(CV), ok=float(max(CV) >= 0.95), d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), any=tc.any(), touch=tc.mean(), path=mvs.sum(), good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan))
         if (ie + 1) % 5 == 0: log(f"   épisode {ie + 1}/{a.n_ep} | {time.time() - t_:.0f}s")
     m = lambda nm, k_: float(np.nanmean([r[k_] for r in RES[nm]]))
@@ -90,6 +91,12 @@ def main():
     for nm in POL:
         log(f"   {nm:>42s} : objet rapproché du but de {m(nm, 'fin'):+.1f} px à la fin ({m(nm, 'fin') / m(nm, 'd0'):+.0%} du chemin ; au mieux {m(nm, 'best'):+.1f} px) | épisodes où il se rapproche : {np.mean([r['fin'] > 1 for r in RES[nm]]):.0%}"
             f" | touche l'objet dans {m(nm, 'any'):.0%} des épisodes ({m(nm, 'touch'):.0%} des gestes) | objet déplacé de {m(nm, 'path'):.1f} px | poussées qui rapprochent : {m(nm, 'good'):.0%}")
+    if a.steps >= 100:                                                 # question user (14 déc.) : s'arrête-t-il ? reste-t-il immobile vers la fin, comme s'il savait que la fin approche ?
+        nb = 10 if a.steps >= 400 else 5; log(f"\n=== AU FIL DU TEMPS ({nb} tranches de l'épisode ; moyenne des {a.n_ep} épisodes) : la main bouge de … px par geste | épisodes où la main est IMMOBILE (< 0,3 px par geste dans la tranche) | gestes au contact | objet déplacé dans la tranche | distance au but" + (" | couverture" if a.task == "pusht" else ""))
+        for nm in POL:
+            q_ = TL[nm]; n_ = min(x.shape[1] for x in q_); q_ = np.stack([x[:, :n_] for x in q_]); ed = np.linspace(0, n_, nb + 1).astype(int); log(f"   {nm.strip()}")
+            for b_ in range(nb):
+                z = q_[:, :, ed[b_]:ed[b_ + 1]]; log(f"      gestes {ed[b_]:3d}–{ed[b_ + 1]:3d} : main {z[:, 0].mean():.2f} px par geste | immobile dans {np.mean(z[:, 0].mean(-1) < 0.3):.0%} des épisodes | au contact {z[:, 2].mean():.0%} des gestes | objet déplacé de {z[:, 1].sum(-1).mean():4.1f} px | but à {z[:, 3, -1].mean():4.1f} px" + (f" | couverture {z[:, 4, -1].mean():.0%}" if a.task == "pusht" else ""))
     log("\n=== LES PLANS (tous les regards) : longueur du plan (de la main à la 15e position) | écart entre la fin du plan et l'objet | écart main–objet au moment du regard")
     for nm in POL:
         if PL[nm]: q_ = np.array(PL[nm]); log(f"   {nm:>42s} : plan long de {q_[:, 0].mean():.1f} px | la fin du plan est à {q_[:, 1].mean():.1f} px de l'objet (la main en était à {q_[:, 2].mean():.1f} px) | plans de moins de 2 px : {np.mean(q_[:, 0] < 2):.0%} | {len(q_)} plans")
