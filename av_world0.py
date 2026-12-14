@@ -72,7 +72,7 @@ def fric_sound(pos, mat, m, T, level):
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, mobile_delay=0, smin=0.02, smax=0.08,
                force_mtype=None, force_tcut=None, p_obj=0.45, mob_size=0.10, calm=0.0, p_out=0.0, table=0.4, p_auto=None, kick=0.0, p_parent=0.0, blocks=0.0,
-               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0):
+               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0, repos=0.0):
     """-> sens : X (n,T,H,H,3), A (n,T,a_sub*2,NB), TOUCH (n,T,8), PROP (n,T,4) ; volonté : CMD (n,T,2) ;
     examens : HAND (n,T,2), RH (n,), INVIEW (n,T), POS (n,T,3,2) [NaN absent], ANG, SHAPE, NOBJ, IMP, TSRC (n,T) [0 rien,
     1 toucher ACTIF, 2 PASSIF], MOB (n,T,2), LINK (n,T) [mobile relié au geste], MTYPE (n,) [0 relié, 1 autonome,
@@ -222,6 +222,9 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
             ck_ = adj if adj is not None else int(rng.integers(N))
             if adj is None: a_ = rng.uniform(0, 2 * math.pi); Hp = place(P[ck_] + (rc[ck_] + Rh + 0.015) * np.array([math.cos(a_), math.sin(a_)], np.float32))
             mode, dirv, turn, left, spd, cst = "pousse", aim(ck_), 0.0, int(rng.integers(3, 7)), float(np.exp(rng.uniform(math.log(0.02), math.log(0.08)))), "P"
+        rest = repos > 0 and rng.random() < repos                    # FILM DE REPOS (14 déc., décision user) : sa main ne fait RIEN de tout le film (mesuré : sans ça, quand rien ne change, sa main bouge dans 9 films sur 10) ; repos = 0 : monde inchangé, mêmes tirages
+        if rest and N > 0 and adj is None and not blind and rng.random() < 0.5:   # une fois sur deux, au repos PRÈS d'un objet (de collée à 5 px du contact) : c'est là qu'il est tenté de pousser
+            k_ = int(rng.integers(N)); a_ = rng.uniform(0, 2 * math.pi); Hp = place(P[k_] + (rc[k_] + Rh + rng.uniform(0.0, 0.15)) * np.array([math.cos(a_), math.sin(a_)], np.float32))
         pg = 0.35 if stage == "0c" else 0.15                         # 0c : plus de gigotage (les coups de pied du mobile)
         for t in range(T):
             if t > 0:
@@ -285,6 +288,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                     if rb > 0: a = -spd * dirv + rng.normal(0, 0.015, 2); rb -= 1
                     else: d = tgt - Hp; a = spd * d / max(np.linalg.norm(d), spd) + rng.normal(0, 0.015, 2)
                 else: d = tgt - Hp; a = spd * d / max(np.linalg.norm(d), spd) + rng.normal(0, ns_, 2)
+                if rest: a = np.zeros(2)                             # film de repos : aucun geste
                 CMD[i, t] = np.clip(a, -vmax, vmax)
                 H0 = Hp.copy(); Hp = place(Hp + CMD[i, t])
                 P0 = P.copy(); P = P + V; ang = ang + om

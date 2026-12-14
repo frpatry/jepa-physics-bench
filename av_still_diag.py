@@ -9,12 +9,12 @@ import argparse, numpy as np, torch
 from av_phase0 import H
 from av_world0 import gen_world0
 
-p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--vary", type=float, default=0.5); p.add_argument("--contour", type=float, default=0.5); p.add_argument("--chain", type=float, default=0.5); p.add_argument("--n", type=int, default=3000)
+p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--vary", type=float, default=0.5); p.add_argument("--contour", type=float, default=0.5); p.add_argument("--chain", type=float, default=0.5); p.add_argument("--n", type=int, default=3000); p.add_argument("--repos", type=float, default=0.0)
 a = p.parse_args(); cfg = torch.load(a.ckpt, map_location="cpu", weights_only=False)["cfg"]; T = int(cfg.get("T", 16))
 wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; wkw["vary"] = a.vary
 print(f"monde du bébé {wkw} | films de {T} images, {a.n} films par cas", flush=True)
-for c, ch in ((a.contour, 0.0), (a.contour, a.chain)):
-    w = gen_world0(a.n, "0e", T, H, seed=881_000, contour=c, chain=ch, **wkw); PO, HA, NO, RHh, SH = w["POS"] * H, w["HAND"] * H, w["NOBJ"], np.asarray(w["RH"]) * H, np.asarray(w["SHAPE"])
+for c, ch, rp in ((a.contour, 0.0, 0.0), (a.contour, a.chain, 0.0)) + (((a.contour, 0.0, a.repos),) if a.repos > 0 else ()):
+    w = gen_world0(a.n, "0e", T, H, seed=881_000, contour=c, chain=ch, repos=rp, **wkw); PO, HA, NO, RHh, SH = w["POS"] * H, w["HAND"] * H, w["NOBJ"], np.asarray(w["RH"]) * H, np.asarray(w["SHAPE"])
     R = []                                                             # déplacement max des objets | écart au contact : début, au plus près, fin | chemin de la main | déplacement net de la main | déplacement de l'objet le plus proche
     for i in range(a.n):
         N = int(NO[i])
@@ -23,7 +23,7 @@ for c, ch in ((a.contour, 0.0), (a.contour, a.chain)):
         rc = 4.0 + RHh[i]                                              # contact ≈ rayon moyen d'un objet (4 px) + rayon de la main : repère grossier, le même pour tous les films
         g = np.linalg.norm(PO[i, :, k] - HA[i], axis=-1) - rc
         R.append((mv.max(), g[0], g.min(), g[-1], np.linalg.norm(np.diff(HA[i], axis=0), axis=-1).sum(), np.linalg.norm(HA[i, -1] - HA[i, 0]), mv[k]))
-    R = np.array(R); print(f"\n=== contour = {c}, chain = {ch} : {len(R)} films avec au moins un objet | films où AUCUN objet n'a bougé (< 0,3 px) : {np.mean(R[:, 0] < 0.3):.0%} | un objet a bougé de 0,3 à 2 px : {np.mean((R[:, 0] >= 0.3) & (R[:, 0] < 2)):.0%} | de plus de 2 px : {np.mean(R[:, 0] >= 2):.0%}")
+    R = np.array(R); print(f"\n=== contour = {c}, chain = {ch}, repos = {rp} : {len(R)} films avec au moins un objet | films où AUCUN objet n'a bougé (< 0,3 px) : {np.mean(R[:, 0] < 0.3):.0%} | un objet a bougé de 0,3 à 2 px : {np.mean((R[:, 0] >= 0.3) & (R[:, 0] < 2)):.0%} | de plus de 2 px : {np.mean(R[:, 0] >= 2):.0%}")
     for nm, m in (("AUCUN objet n'a bougé (< 0,3 px)", R[:, 0] < 0.3), ("un objet a bougé de 0,3 à 2 px", (R[:, 0] >= 0.3) & (R[:, 0] < 2)), ("un objet a bougé de plus de 2 px", R[:, 0] >= 2)):
         print(f"   {nm}")
         for nh, mh in (("main COLLÉE au début (< 1,5 px du contact)", R[:, 1] < 1.5), ("main à 1,5–5 px du contact au début", (R[:, 1] >= 1.5) & (R[:, 1] < 5)), ("main plus loin au début", R[:, 1] >= 5)):
