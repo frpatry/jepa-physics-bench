@@ -130,7 +130,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     image), puis pousse vers lui 3 à 9 images (lent comme vif). Aucun but, aucune étiquette : un côté tiré au hasard. contour = 0 : monde inchangé (mêmes tirages).
     chain (0..1) : JEU ENCHAÎNÉ (14 déc. 2026, accord user ; Push-T : il pose le T à la bonne place mais ne le TOURNE pas, une poussée ne suffit pas) — cette part de ses films COMMENCE contre un objet par une
     poussée courte (3 à 6 images), et après chaque poussée de ce jeu il continue AVEC LE MÊME OBJET (cette part des fois) : il S'ÉLOIGNE (2 à 4 images, une fois sur deux), REVIENT par un côté quelconque (le même
-    ou un autre, en faisant le tour) et REPOUSSE. Une poussée sur deux vise le BOUT de l'objet (à côté du centre) : l'objet tourne. Aucun but, aucune étiquette. chain = 0 : monde inchangé (mêmes tirages)."""
+    ou un autre, en faisant le tour) et REPOUSSE. Une poussée sur deux vise le BOUT de l'objet (à côté du centre) : l'objet tourne. 4 retours sur 10 FRÔLENT l'objet (le tour passe trop près : la main accroche ce qui dépasse, l'objet tourne presque sur place). Aucun but, aucune étiquette. chain = 0 : monde inchangé (mêmes tirages)."""
     cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3
     if cf["nobj"][1] == 0 and nobj is None: push = 0.0             # étapes sans objet (bras, mains, mobile) : babillage inchangé
     yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
@@ -233,6 +233,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                     else:                                            # il REVIENT : un côté quelconque (le même ou un autre), en faisant le tour sans toucher, puis il repousse
                         r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(-math.pi, math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
                         mode, pseg, spd, left, cst = "contourne", False, float(rng.uniform(0.06, vmax)), 40, "c"
+                        if rng.random() < 0.4: cR = float(rc[ck_] + Rh * rng.uniform(0.2, 0.7)); spd = float(rng.uniform(0.03, 0.07)); left = int(rng.integers(5, 11))   # il FRÔLE l'objet en tournant autour : sa main accroche ce qui dépasse, l'objet TOURNE presque sur place
                 elif left <= 0:                                      # BABILLAGE (modes de v5)
                     cst = ""; left = rng.integers(2, 7); u_ = rng.random(); spd = rng.uniform(0.015, vmax); mode = "tgt"; cb = False
                     if push > 0 and rng.random() < push: left = rng.integers(3, 11); spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax))))   # lent comme rapide, gestes plus longs
