@@ -72,7 +72,7 @@ def fric_sound(pos, mat, m, T, level):
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, mobile_delay=0, smin=0.02, smax=0.08,
                force_mtype=None, force_tcut=None, p_obj=0.45, mob_size=0.10, calm=0.0, p_out=0.0, table=0.4, p_auto=None, kick=0.0, p_parent=0.0, blocks=0.0,
-               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0):
+               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0):
     """-> sens : X (n,T,H,H,3), A (n,T,a_sub*2,NB), TOUCH (n,T,8), PROP (n,T,4) ; volonté : CMD (n,T,2) ;
     examens : HAND (n,T,2), RH (n,), INVIEW (n,T), POS (n,T,3,2) [NaN absent], ANG, SHAPE, NOBJ, IMP, TSRC (n,T) [0 rien,
     1 toucher ACTIF, 2 PASSIF], MOB (n,T,2), LINK (n,T) [mobile relié au geste], MTYPE (n,) [0 relié, 1 autonome,
@@ -127,7 +127,10 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     vary = 0 : monde inchangé (mêmes tirages).
     contour (0..1) : JEU AVEC CONTOURNEMENT (13 déc. 2026, accord user ; film à trou : main du mauvais côté -> il va droit sur l'objet, il n'a jamais vu « faire le tour
     puis pousser ») — cette part de ses films COMMENCE ainsi, et cette part de ses gestes suivants aussi (s'il regarde) : il choisit un objet (celui qu'il touche, sinon un qu'il voit) et un AUTRE CÔTÉ au hasard (à plus d'un quart de tour), en fait le tour sans le toucher (1.6 à 3.2 px par
-    image), puis pousse vers lui 3 à 9 images (lent comme vif). Aucun but, aucune étiquette : un côté tiré au hasard. contour = 0 : monde inchangé (mêmes tirages)."""
+    image), puis pousse vers lui 3 à 9 images (lent comme vif). Aucun but, aucune étiquette : un côté tiré au hasard. contour = 0 : monde inchangé (mêmes tirages).
+    chain (0..1) : JEU ENCHAÎNÉ (14 déc. 2026, accord user ; Push-T : il pose le T à la bonne place mais ne le TOURNE pas, une poussée ne suffit pas) — cette part de ses films COMMENCE contre un objet par une
+    poussée courte (3 à 6 images), et après chaque poussée de ce jeu il continue AVEC LE MÊME OBJET (cette part des fois) : il S'ÉLOIGNE (2 à 4 images, une fois sur deux), REVIENT par un côté quelconque (le même
+    ou un autre, en faisant le tour) et REPOUSSE. Une poussée sur deux vise le BOUT de l'objet (à côté du centre) : l'objet tourne. Aucun but, aucune étiquette. chain = 0 : monde inchangé (mêmes tirages)."""
     cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3
     if cf["nobj"][1] == 0 and nobj is None: push = 0.0             # étapes sans objet (bras, mains, mobile) : babillage inchangé
     yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
@@ -210,11 +213,28 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
         if contour > 0 and N > 0 and not blind and rng.random() < contour:   # JEU AVEC CONTOURNEMENT : ce film COMMENCE par le tour d'un objet (celui qu'il touche, sinon un qu'il voit), vers un AUTRE côté tiré au hasard
             ck_ = adj if adj is not None else int(rng.integers(N)); r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(0.5 * math.pi, 1.5 * math.pi))
             cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05)); mode, spd, left, turn = "contourne", float(rng.uniform(0.06, vmax)), 40, 0.0
+        cst = ""                                                     # JEU ENCHAÎNÉ : "p" = poussée de ce jeu en cours, "r" = il s'éloigne (puis il reviendra)
+        def aim(k_):                                                 # direction d'une poussée vers l'objet k_ ; une fois sur deux vers son BOUT (à côté du centre)
+            r_ = P[k_] - Hp; q_ = P[k_]
+            if chain > 0 and rng.random() < 0.5: n_ = np.array([-r_[1], r_[0]]) / (float(np.linalg.norm(r_)) + 1e-6); q_ = P[k_] + n_ * float(rng.uniform(-0.8, 0.8)) * float(rc[k_])
+            d_ = q_ - Hp; a_ = math.atan2(d_[1], d_[0]) + rng.normal(0, 0.1 if chain > 0 else 0.2); return np.array([math.cos(a_), math.sin(a_)])
+        if chain > 0 and N > 0 and not blind and rng.random() < chain:   # JEU ENCHAÎNÉ : ce film COMMENCE contre un objet par une poussée courte ; la suite (s'éloigner, revenir, repousser) vient après
+            ck_ = adj if adj is not None else int(rng.integers(N))
+            if adj is None: a_ = rng.uniform(0, 2 * math.pi); Hp = place(P[ck_] + (rc[ck_] + Rh + 0.015) * np.array([math.cos(a_), math.sin(a_)], np.float32))
+            mode, dirv, turn, left, spd, cst = "pousse", aim(ck_), 0.0, int(rng.integers(3, 7)), float(np.exp(rng.uniform(math.log(0.02), math.log(0.08)))), "P"
         pg = 0.35 if stage == "0c" else 0.15                         # 0c : plus de gigotage (les coups de pied du mobile)
         for t in range(T):
             if t > 0:
-                if left <= 0:                                        # BABILLAGE (modes de v5)
-                    left = rng.integers(2, 7); u_ = rng.random(); spd = rng.uniform(0.015, vmax); mode = "tgt"; cb = False
+                if left <= 0 and cst and N > 0 and (cst in ("P", "r") or rng.random() < chain):   # JEU ENCHAÎNÉ : même objet — il s'éloigne (1 fois sur 2), revient par un côté quelconque, repousse
+                    trig = False
+                    if cst in ("p", "P") and rng.random() < 0.5:     # il S'ÉLOIGNE de l'objet, 2 à 4 images
+                        r_ = Hp - P[ck_]; a_ = math.atan2(r_[1], r_[0]) + rng.normal(0, 0.5); dirv = np.array([math.cos(a_), math.sin(a_)])
+                        mode, pseg, spd, left, cst = "direction", True, float(rng.uniform(0.03, vmax)), int(rng.integers(2, 5)), "r"
+                    else:                                            # il REVIENT : un côté quelconque (le même ou un autre), en faisant le tour sans toucher, puis il repousse
+                        r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(-math.pi, math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
+                        mode, pseg, spd, left, cst = "contourne", False, float(rng.uniform(0.06, vmax)), 40, "c"
+                elif left <= 0:                                      # BABILLAGE (modes de v5)
+                    cst = ""; left = rng.integers(2, 7); u_ = rng.random(); spd = rng.uniform(0.015, vmax); mode = "tgt"; cb = False
                     if push > 0 and rng.random() < push: left = rng.integers(3, 11); spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax))))   # lent comme rapide, gestes plus longs
                     stk = False; trig = False
                     if push > 0:                                     # JEU DE POUSSÉE : un quart de TRAITS à vide, et (s'il regarde) 3 sur 10 VERS un objet qu'il voit
@@ -251,7 +271,8 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                 elif mode == "contourne":                            # il fait le TOUR de l'objet (sans le traverser) jusqu'au côté choisi, puis il pousse vers lui
                     r_ = Hp - P[ck_]; al_ = math.atan2(r_[1], r_[0]); da_ = (cphi - al_ + math.pi) % (2 * math.pi) - math.pi
                     if abs(da_) < 0.2 and abs(float(np.linalg.norm(r_)) - cR) < 0.03:
-                        a_ = math.atan2(-r_[1], -r_[0]) + rng.normal(0, 0.2); mode, dirv, turn = "pousse", np.array([math.cos(a_), math.sin(a_)]), 0.0
+                        if chain > 0: mode, dirv, turn, cst = "pousse", aim(ck_), 0.0, "p"
+                        else: a_ = math.atan2(-r_[1], -r_[0]) + rng.normal(0, 0.2); mode, dirv, turn = "pousse", np.array([math.cos(a_), math.sin(a_)]), 0.0
                         left = int(rng.integers(3, 10)); spd = float(np.exp(rng.uniform(math.log(0.02), math.log(0.08)))); trig = False; a = spd * dirv
                     else:
                         al2 = al_ + float(np.clip(da_, -0.6, 0.6)); d = P[ck_] + cR * np.array([math.cos(al2), math.sin(al2)]) - Hp
