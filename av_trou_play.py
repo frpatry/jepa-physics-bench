@@ -76,12 +76,13 @@ def main():
                             for _ in range(a.pause): env.step(np.zeros(2, np.float32)); D.append(dpos()); CV.append(env.coverage() if PT else 0.0)   # tout s'immobilise avant qu'il regarde
                         plan, k = fill(env, end), 0; og = env.g - env.P; oh = env.P - env.Hp; pd = plan[min(a.n_exec, len(plan)) - 1] - env.Hp; u = lambda q: q / (np.linalg.norm(q) + 1e-9)
                         PL[nm].append((float(np.linalg.norm(plan[-1] - env.Hp)) * H, float(np.linalg.norm(plan[-1] - env.P)) * H, float(np.linalg.norm(env.Hp - env.P)) * H))
-                        LOGS.append(dict(j=j, t=env.t, img=env.X[env.t].copy(), hand=env.Hp.copy(), obj=env.P.copy(), plan=plan.copy(), d=dpos(), side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H))
+                        LOGS.append(dict(j=j, t=env.t, img=env.X[env.t].copy(), hand=env.Hp.copy(), obj=env.P.copy(), plan=plan.copy(), d=dpos(), side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H, reach=float(env.rc + env.Rh) * H))
                     g = np.clip(plan[k] - env.PROP[env.t, :2], -VMAX, VMAX).astype(np.float32); k += 1     # le geste qui mène son bras là où il l'a rempli
                 env.step(g); D.append(dpos()); CV.append(env.coverage() if PT else 0.0)
             D = np.array(D); Pp = env.POS[ts:env.t + 1] * H; mvs = np.linalg.norm(np.diff(Pp, axis=0), axis=-1); tc = np.abs(env.TOUCH[ts + 1:env.t + 1]).sum(-1) > 0; push = mvs > 0.2
             if end is True and a.gif and ie < a.viz_ep:
                 import os; os.makedirs(a.gif, exist_ok=True); save_gif(env, ts, f"{a.gif}/ep{ep}.gif", f"film a trou | ep. {ep} | but {D[0]:.1f} -> {D[-1]:.1f} px (min {D.min():.1f})", max_frames=a.steps + 1, cov=PT)
+            for i_, x_ in enumerate(LOGS): x_["dn"] = LOGS[i_ + 1]["d"] if i_ + 1 < len(LOGS) else float(D[-1])   # distance au but au regard SUIVANT (après les gestes exécutés)
             if end is True: DET.setdefault(ep, (LOGS, env.HAND[ts:env.t + 1].copy(), env.POS[ts:env.t + 1].copy(), env.g.copy(), D))
             Hm = np.linalg.norm(np.diff(env.HAND[ts:env.t + 1] * H, axis=0), axis=-1); n_ = min(len(Hm), len(mvs), len(tc), len(D) - 1); TL.setdefault(nm, []).append(np.stack([Hm[:n_], mvs[:n_], tc[:n_].astype(np.float32), D[1:n_ + 1], np.array(CV[1:n_ + 1], np.float32)]))   # AU FIL DU TEMPS : main, objet, contact, distance, couverture, geste par geste
             RES[nm].append(dict(cv0=CV[0], cvf=CV[-1], cvm=max(CV), ok=float(max(CV) >= 0.95), d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), any=tc.any(), touch=tc.mean(), path=mvs.sum(), good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan))
@@ -110,6 +111,25 @@ def main():
     AL = [x for ep in DET for x in DET[ep][0]]; beh = [x for x in AL if x["side"] > 0.7]; oth = [x for x in AL if x["side"] <= 0.7]
     for nm_, L_ in (("main DERRIÈRE l'objet", beh), ("main ailleurs", oth)):
         if L_: log(f"   {nm_} ({len(L_)} regards) : le bras rempli part vers l'objet {np.mean([x['toobj'] for x in L_]):+.2f}, dans le sens du but {np.mean([x['togoal'] for x in L_]):+.2f}, longueur {np.mean([x['amp'] for x in L_]):.1f} px")
+    # PRÈS DU BUT (question user, 14 déc.) : quand l'objet est déjà sur le but, le bras qu'il remplit va-t-il TOUCHER l'objet (objet vu comme un disque) ? et l'objet sort-il vraiment ?
+    def touch_(x, n_): q_ = x["plan"][:n_]; return float(np.linalg.norm(q_ - x["obj"], axis=-1).min()) * H < x["reach"]
+    log(f"\n=== PRÈS DU BUT : le bras qu'il remplit touche-t-il l'objet ? (tous les regards des {len(DET)} épisodes, avec l'image du but ; « sorti » = l'objet est à plus de 1 px plus loin du but au regard suivant)")
+    for nm_, L_ in (("objet SUR le but (< 1,5 px)", [x for x in AL if x["d"] < 1.5]), ("objet près (1,5 à 4 px)", [x for x in AL if 1.5 <= x["d"] < 4]), ("objet loin (> 4 px)", [x for x in AL if x["d"] >= 4])):
+        if not L_: log(f"   {nm_} : aucun regard"); continue
+        t4 = np.array([touch_(x, a.n_exec) for x in L_]); t15 = np.array([touch_(x, len(x["plan"])) for x in L_]); out = np.array([x["dn"] > x["d"] + 1 for x in L_]); st = np.array([x["amp"] < 1 for x in L_])
+        log(f"   {nm_:>28s} : {len(L_)} regards | main à {np.mean([x['gap'] for x in L_]):.1f} px de l'objet (contact à {np.mean([x['reach'] for x in L_]):.1f} px) | les {a.n_exec} gestes remplis : longueur {np.mean([x['amp'] for x in L_]):.1f} px, presque immobiles (< 1 px) {st.mean():.0%}, TOUCHENT l'objet {t4.mean():.0%} | le bras entier (15 positions) touche l'objet {t15.mean():.0%}"
+            f" | objet sorti au regard suivant : {out.mean():.0%} (quand les gestes remplis touchent : {out[t4].mean() if t4.any() else float('nan'):.0%} ; quand ils ne touchent pas : {out[~t4].mean() if (~t4).any() else float('nan'):.0%})")
+    if a.viz:                                                          # planche : les moments où l'objet était SUR le but — d'abord ceux où il en est sorti juste après, puis ceux où il y est resté
+        import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+        nr = [(ep, x) for ep in sorted(DET) for x in DET[ep][0] if x["d"] < 1.5]; sel = [q for q in nr if q[1]["dn"] > q[1]["d"] + 1][:21] + [q for q in nr if q[1]["dn"] <= q[1]["d"] + 1][:14]
+        if sel:
+            nc = 7; nrw = (len(sel) + nc - 1) // nc; fig, ax = plt.subplots(nrw, nc, figsize=(2.0 * nc, 2.1 * nrw), squeeze=False)
+            for A in ax.ravel(): A.set_xticks([]); A.set_yticks([])
+            for k_, (ep, x) in enumerate(sel):
+                A = ax[k_ // nc, k_ % nc]; g = DET[ep][3]; A.imshow(np.clip(x["img"], 0, 1), interpolation="nearest"); pl = np.concatenate([x["hand"][None], x["plan"]]) * H - 0.5
+                A.plot(pl[:, 0], pl[:, 1], "-", color="orange", lw=1.2); A.plot(pl[1:a.n_exec + 1, 0], pl[1:a.n_exec + 1, 1], ".", color="orange", ms=5); A.plot([pl[-1, 0]], [pl[-1, 1]], "x", color="red", ms=5)
+                A.plot([g[0] * H - 0.5], [g[1] * H - 0.5], "+", color="lime", ms=9, mew=1.8); A.set_title(f"ép. {ep}, geste {x['j']} : but à {x['d']:.1f} px\nensuite {x['dn']:.1f} px", fontsize=7, color="red" if x["dn"] > x["d"] + 1 else "black"); A.set_xlim(-0.5, H - 0.5); A.set_ylim(H - 0.5, -0.5)
+            fig.suptitle("objet SUR le but (< 1,5 px) : orange = le bras qu'il remplit (points = gestes exécutés, croix rouge = fin du bras) ; titre rouge = l'objet est sorti juste après", fontsize=8); fig.tight_layout(); f_ = a.viz.replace(".png", "_but.png"); fig.savefig(f_, dpi=110); log(f"planche près du but : {f_}")
     if a.dump and FED:
         import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
         fig, ax = plt.subplots(3, len(FED), figsize=(2.4 * len(FED), 7.6), squeeze=False)
