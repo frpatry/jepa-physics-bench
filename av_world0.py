@@ -72,7 +72,7 @@ def fric_sound(pos, mat, m, T, level):
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, mobile_delay=0, smin=0.02, smax=0.08,
                force_mtype=None, force_tcut=None, p_obj=0.45, mob_size=0.10, calm=0.0, p_out=0.0, table=0.4, p_auto=None, kick=0.0, p_parent=0.0, blocks=0.0,
-               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0):
+               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0):
     """-> sens : X (n,T,H,H,3), A (n,T,a_sub*2,NB), TOUCH (n,T,8), PROP (n,T,4) ; volonté : CMD (n,T,2) ;
     examens : HAND (n,T,2), RH (n,), INVIEW (n,T), POS (n,T,3,2) [NaN absent], ANG, SHAPE, NOBJ, IMP, TSRC (n,T) [0 rien,
     1 toucher ACTIF, 2 PASSIF], MOB (n,T,2), LINK (n,T) [mobile relié au geste], MTYPE (n,) [0 relié, 1 autonome,
@@ -124,7 +124,10 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     vary (0..1) : JEU PLUS VARIÉ (29 nov. 2026, av_couv_diag : au contact sa main va à 0.75 px par pas et pousse 7 pas, le planificateur essaie 2.4 px par pas
     pendant 3 pas) — cette part de ses gestes sont des SEGMENTS façon planificateur (direction constante 4 pas, vitesse |N(0, 0.06)| par axe, une fois sur deux vers
     un objet qu'il voit, sans réaction au contact), et cette part de ses poussées nées d'un contact sont COURTES (2–5 pas) et jusqu'à la vitesse maximale.
-    vary = 0 : monde inchangé (mêmes tirages)."""
+    vary = 0 : monde inchangé (mêmes tirages).
+    contour (0..1) : JEU AVEC CONTOURNEMENT (13 déc. 2026, accord user ; film à trou : main du mauvais côté -> il va droit sur l'objet, il n'a jamais vu « faire le tour
+    puis pousser ») — cette part de ses gestes (s'il regarde) : il choisit un objet qu'il voit et un CÔTÉ AU HASARD, en fait le tour sans le toucher (1.6 à 3.2 px par
+    image), puis pousse vers lui 3 à 9 images (lent comme vif). Aucun but, aucune étiquette : un côté tiré au hasard. contour = 0 : monde inchangé (mêmes tirages)."""
     cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3
     if cf["nobj"][1] == 0 and nobj is None: push = 0.0             # étapes sans objet (bras, mains, mobile) : babillage inchangé
     yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
@@ -222,6 +225,9 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                         if N > 0 and not blind and rng.random() < 0.5:
                             d_ = P[int(rng.integers(N))] - Hp; a_ = math.atan2(d_[1], d_[0]) + rng.normal(0, 0.4); dirv = np.array([math.cos(a_), math.sin(a_)])
                         stk, pseg, mode, spd, left = True, True, "direction", sp_, 4
+                    if contour > 0 and N > 0 and not blind and not stk and rng.random() < contour:   # JEU AVEC CONTOURNEMENT : un objet qu'il voit, un côté au hasard
+                        ck_ = int(rng.integers(N)); cphi = float(rng.uniform(0, 2 * math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
+                        stk, pseg, mode, spd, left = True, False, "contourne", float(rng.uniform(0.05, vmax)), 40
                     if stk: pass
                     elif circ > 0 and lastd is not None and rng.random() < 0.1:   # il rejoue un geste récent, SANS contact (rejouer ≠ contact)
                         mode, dirv, rb = "rejoue", lastd, int(rng.integers(1, 3)); left = rb + int(rng.integers(2, 5)); spd = max(spd, 0.03); CIRC[i, t] = 2
@@ -239,6 +245,14 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                 if mode == "immobile": a = rng.normal(0, 0.004, 2)
                 elif mode == "pousse":                               # il POUSSE ce qu'il a senti, longtemps, en tournant parfois un peu
                     c_, s_ = math.cos(turn), math.sin(turn); dirv = np.array([c_ * dirv[0] - s_ * dirv[1], s_ * dirv[0] + c_ * dirv[1]]); a = spd * dirv + rng.normal(0, min(0.004, 0.2 * spd), 2)
+                elif mode == "contourne":                            # il fait le TOUR de l'objet (sans le traverser) jusqu'au côté choisi, puis il pousse vers lui
+                    r_ = Hp - P[ck_]; al_ = math.atan2(r_[1], r_[0]); da_ = (cphi - al_ + math.pi) % (2 * math.pi) - math.pi
+                    if abs(da_) < 0.2 and abs(float(np.linalg.norm(r_)) - cR) < 0.03:
+                        a_ = math.atan2(-r_[1], -r_[0]) + rng.normal(0, 0.2); mode, dirv, turn = "pousse", np.array([math.cos(a_), math.sin(a_)]), 0.0
+                        left = int(rng.integers(3, 10)); spd = float(np.exp(rng.uniform(math.log(0.02), math.log(0.08)))); trig = False; a = spd * dirv
+                    else:
+                        al2 = al_ + float(np.clip(da_, -0.6, 0.6)); d = P[ck_] + cR * np.array([math.cos(al2), math.sin(al2)]) - Hp
+                        a = spd * d / max(np.linalg.norm(d), spd) + rng.normal(0, min(0.004, 0.2 * spd), 2)
                 elif mode == "direction": a = spd * dirv + rng.normal(0, ns_, 2)
                 elif mode == "gigote": a = rng.normal(0, 0.05, 2)
                 elif mode == "rejoue": a = spd * (-1.0 if rb > 0 else 1.0) * dirv + rng.normal(0, 0.015, 2); rb -= 1   # recule puis refait
@@ -336,7 +350,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                     if mode == "pousse":
                         nocon = 0 if TSRC[i, t] > 0 else nocon + 1
                         if trig and nocon >= 4: left = 0              # (poussée née d'un contact) il ne sent plus rien : il arrête
-                    elif pseg: pass                                  # (segment façon planificateur : il le finit, contact ou non)
+                    elif pseg or mode == "contourne": pass           # (segment façon planificateur, tour d'un objet : il le finit, contact ou non)
                     elif TSRC[i, t] == 1 and lastd is not None and rng.random() < 0.7 * push:   # (pendant un trait déjà en cours : rien, il continue)
                         fd = (felt - Hp) / (float(np.linalg.norm(felt - Hp)) + 1e-6) if felt is not None else lastd
                         dirv = fd if rng.random() < 0.6 else np.asarray(lastd, np.float64); mode, nocon, trig = "pousse", 0, True; left = int(rng.integers(8, 17))
