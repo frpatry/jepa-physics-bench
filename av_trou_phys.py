@@ -17,13 +17,13 @@ from av_trou_train import wrap
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=12); p.add_argument("--t0", type=int, default=3); p.add_argument("--vary", type=float, default=0.5)
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=12); p.add_argument("--t0", type=int, default=3); p.add_argument("--vary", type=float, default=0.5); p.add_argument("--hs", type=str, default="4,8", help="horizons mesurés, en images (1 = une seule image plus tard ; seuils de poussée adaptés aux petits horizons)")
     p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
     pk = torch.load(a.pred, map_location=dev, weights_only=False); pred = wrap(baby.pred, d).to(dev); pred.load_state_dict(pk["pred"]); pred.eval(); pred0 = wrap(baby.pred, d).to(dev).eval()   # pred0 = l'imagination d'origine du bébé (drapeau « inconnu » à 0 = prédicteur d'origine)
-    P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); t0 = a.t0; HS = (4, 8)
+    P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); t0 = a.t0; HS = tuple(int(x) for x in a.hs.split(","))
     wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0)), "vary": a.vary}
     ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; ci0 = np.where(fr <= t0)[0]; vis = lambda f: (md == 0) & (fr == f)
     MOD = {"imagination du film à trou": pred, "imagination d'origine du bébé": pred0}
@@ -55,7 +55,8 @@ def main():
     for h in HS:
         f = t0 + h; mvo = (PO[:, f] - PO[:, t0]).norm(dim=-1); mvh = (HA[:, f] - HA[:, t0]).norm(dim=-1); q0o, q0h = fo(Z0), fh(Z0)
         log(f"\n=== {h} IMAGES PLUS TARD (image {t0} -> image {f})")
-        for nm, Y, q0, fq, G in (("OBJET", PO, q0o, fo, (("poussé de plus de 4 px", mvo > 4), ("poussé de 1,5 à 4 px", (mvo >= 1.5) & (mvo <= 4)), ("pas bougé (< 0,3 px)", mvo < 0.3))), ("MAIN (ce qu'elle sait déjà)", HA, q0h, fh, (("déplacée de plus de 4 px", mvh > 4),))):
+        big = {1: 1.0, 2: 2.0}.get(h, 4.0); mid = 0.4 * big; fx = lambda x: f"{x:g}".replace(".", ",")   # à 1 ou 2 images un objet ne peut pas avoir fait 4 px : seuils plus petits
+        for nm, Y, q0, fq, G in (("OBJET", PO, q0o, fo, ((f"poussé de plus de {fx(big)} px", mvo > big), (f"poussé de {fx(mid)} à {fx(big)} px", (mvo >= mid) & (mvo <= big)), ("pas bougé (< 0,3 px)", mvo < 0.3))), ("MAIN (ce qu'elle sait déjà)", HA, q0h, fh, ((f"déplacée de plus de {fx(big)} px", mvh > big),))):
             for gn, gm in G:
                 m = te & gm
                 if int(m.sum()) < 10: log(f"   {nm}, {gn} : {int(m.sum())} films (trop peu)"); continue
@@ -63,7 +64,7 @@ def main():
                 for mo in MOD:
                     for g in ("ses gestes", "gestes d'un autre"): log(line(f"{'film à trou' if 'trou' in mo else 'origine'}, {g}", q0, fq(ZP[(mo, g, h)]), Y[:, t0], Y[:, f], m))
         log(f"   MESURE SANS LECTEUR : écart latent aux vraies cases de l'image d'arrivée (toutes les cases de l'image ; plus petit = mieux)")
-        for gn, gm in (("objet poussé de plus de 4 px", mvo > 4), ("objet pas bougé (< 0,3 px)", mvo < 0.3)):
+        for gn, gm in ((f"objet poussé de plus de {fx(big)} px", mvo > big), ("objet pas bougé (< 0,3 px)", mvo < 0.3)):
             m = te & gm
             if int(m.sum()) < 10: continue
             zf = ZF[h][m].float(); er = lambda q: float((q[m].float() - zf).abs().mean()); chg = (Z0[m].float() - zf).abs().mean(-1); top = chg >= chg.quantile(0.9, dim=1, keepdim=True)   # les cases qui ont le plus changé (là où ça bouge)

@@ -16,6 +16,7 @@ import av_phase0
 from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H
 from av_world0 import gen_world0, VIEW
 from av_resume import ridge
+from av_resume_fin import cell_fit
 from av_trou_train import wrap
 
 
@@ -70,14 +71,17 @@ def main():
         return pr, ti, ti0
 
     # ---- films de MESURE (un objet, jamais vus à l'entraînement) + sondes sur de vrais latents ----
-    EV, Xa, Ya, Xt, Yt = [], [], [], [], []; arm = nv + 2 * T + np.arange(T); tch = nv + T + np.arange(T)
+    EV, Xa, Ya, Xt, Yt, Xo, Yo = [], [], [], [], [], [], []; arm = nv + 2 * T + np.arange(T); tch = nv + T + np.arange(T)
     for c0 in range(a.lots):
         w0 = gen_world0(250, "0e", T, H, seed=444_000 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0])); ct = np.abs(w0["TOUCH"]).sum(-1) > 0
         if c0 >= a.lots // 2: EV.append((b, w0["HAND"] * H, w0["POS"][:, :, 0] * H, ct)); continue
         for i in range(0, 250, 50):
             with torch.no_grad(), ac(): tok, _ = to_tok0({k_: x[i:i + 50] for k_, x in b.items()}, st, v, P_, dev); z = F.layer_norm(tgt(tok, allN.expand(len(tok), -1)).float(), (d,))
             Xa.append(z[:, arm].flatten(0, 1).cpu()); Ya.append(torch.from_numpy((w0["HAND"][i:i + 50] * H).reshape(-1, 2)).float()); Xt.append(z[:, tch].flatten(0, 1).cpu()); Yt.append(torch.from_numpy(ct[i:i + 50].reshape(-1, 1)).float())
+            for f_ in (3, 7, 11): Xo.append(z[:, VI[f_]].half().cpu()); Yo.append(torch.from_numpy(w0["POS"][i:i + 50, f_, 0] * H).float())   # vraies cases d'une image -> position de l'objet
     Xa, Ya, Xt, Yt = torch.cat(Xa), torch.cat(Ya), torch.cat(Xt), torch.cat(Yt); cut = len(Xa) * 4 // 5; fh = ridge(Xa[:cut], Ya[:cut]); ft = ridge(Xt[:cut], Yt[:cut])
+    Xo, Yo = torch.cat(Xo), torch.cat(Yo); ko = torch.isfinite(Yo).all(-1); Xo, Yo = Xo[ko], Yo[ko]; cuo = len(Xo) * 4 // 5; fo = cell_fit(Xo[:cuo], Yo[:cuo], d, npf, dev)
+    log(f"lecteur d'objet (instrument) sur de vraies cases jamais vues : {float((fo(Xo[cuo:]) - Yo[cuo:]).norm(dim=-1).mean()):.2f} px")
     HD = np.concatenate([x[1] for x in EV]); OB = np.concatenate([x[2] for x in EV]); CT = np.concatenate([x[3] for x in EV]); nrm = lambda q: np.linalg.norm(q, axis=-1)
     log(f"sondes (instruments) sur de vrais latents jamais vus : bras -> main {float((fh(Xa[cut:]) - Ya[cut:]).norm(dim=-1).mean()):.2f} px ; toucher -> contact, accord {auc(ft(Xt[cut:])[:, 0].numpy(), Yt[cut:, 0].numpy() > 0.5):.2f} (1 = parfait) | {time.time() - t_:.0f}s")
 
@@ -98,6 +102,23 @@ def main():
                 log(f"      {gn}, {int(m.sum())} films : erreur sur la main {nrm(pos - hd)[m].mean():.2f} px (recopier {nrm(h0 - hd)[m].mean():.2f}) | plus petite distance main–objet : vraie {app(hd)[m].mean():.1f} px, remplie {app(pos)[m].mean():.1f}, recopier {app(np.repeat(h0, hd.shape[1], 1))[m].mean():.1f}"
                     f" | trajet de la main : direction {np.nanmean(cos[m]):+.2f}, ampleur {nrm(dp)[m].mean() / max(nrm(dt)[m].mean(), 1e-6):.0%}"
                     f" | contact : senti dans {ct[m].any(1).mean():.0%} des films, annoncé dans {(tc[m] > 0.5).any(1).mean():.0%} ; bon moment (accord image par image) {auc(tc[m].ravel(), ct[m].ravel()):.2f}")
+        with torch.no_grad():                                         # L'OBJET (relevé du 16 déc.) : vrais gestes depuis l'image 3 -> où est l'objet 1, 4, 8 images plus tard ; et, s'il remplit les images, où est-il au milieu du film
+            t0 = 3; ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; q = {h: [] for h in (0, 1, 4, 8)}; qm = []; e = T - 1
+            for b, _, _, _ in EV:
+                for i in range(0, 250, 50):
+                    tok, tokn, cmd = toks({k_: x[i:i + 50] for k_, x in b.items()}); B = len(tok); ci = torch.from_numpy(np.where(fr <= t0)[0]).to(dev).expand(B, -1); ti = torch.from_numpy(ti0).to(dev).expand(B, -1)
+                    with ac(): z = F.layer_norm(tgt(tok, allN.expand(B, -1)).float(), (d,)); pr = pred(baby.context(_gather(tok, ci), ci), ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci).float()
+                    q[0].append(z[:, VI[t0]].half().cpu())
+                    for h in (1, 4, 8): q[h].append(pr[:, torch.from_numpy((md[ti0] == 0) & (fr[ti0] == t0 + h)).to(dev)].half().cpu())
+                    if a.fill_vis: pf, _, tj = fill(tok, tokn, cmd, 0, e, [e, 0]); qm.append(pf.float()[:, torch.from_numpy((md[tj] == 0) & (fr[tj] == 7)).to(dev)].half().cpu())
+            p0 = fo(torch.cat(q[0])).numpy(); out = []
+            for h in (1, 4, 8):
+                ph = fo(torch.cat(q[h])).numpy(); dr = OB[:, t0 + h] - OB[:, t0]; di = ph - p0; big = 1.0 if h == 1 else 4.0; m = np.isfinite(dr).all(-1) & (nrm(dr) > big); s0 = np.isfinite(dr).all(-1) & (nrm(dr) < 0.3)
+                out.append(f"{h} image{'s' if h > 1 else ''} plus tard, poussé de plus de {big:g} px ({int(m.sum())} films, réel {nrm(dr)[m].mean() if m.any() else float('nan'):.1f} px) : part du vrai déplacement {float((di[m] * dr[m]).sum() / max((dr[m] ** 2).sum(), 1e-6)):+.0%}, direction {float(np.mean((di[m] * dr[m]).sum(-1) / (nrm(di[m]) * nrm(dr[m]) + 1e-9))) if m.any() else float('nan'):+.2f} ; pas bougé : lu déplacé de {nrm(di)[s0].mean() if s0.any() else float('nan'):.1f} px")
+            log("   OBJET avec les VRAIS gestes (lu dans les cases imaginées) | " + " | ".join(out))
+            if a.fill_vis:
+                pm = fo(torch.cat(qm)).numpy(); dr = OB[:, e] - OB[:, 0]; m = np.isfinite(dr).all(-1) & (nrm(dr) > 4); sh = lambda P: float(((P[m] - OB[m, 0]) * dr[m]).sum() / max((dr[m] ** 2).sum(), 1e-6))
+                log(f"   OBJET dans le FILM REMPLI (variante B, image 7 sur {e}, poussé de plus de 4 px, {int(m.sum())} films) : part du chemin départ -> but {sh(pm):+.0%} (vrai objet {sh(OB[:, 7]):+.0%}) | erreur de position {nrm(pm - OB[:, 7])[m].mean():.1f} px")
         pred.train()
 
     evalue(0); jobs = []; seed = 70_000_000; it = 0; R = {}
@@ -128,9 +149,9 @@ def main():
                 opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(pred.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step(); it += 1
                 R.setdefault(kind, []).append([float(per[k_].detach()) if k_ in per else float("nan") for k_ in range(4)])
                 if it % 500 == 0:
-                    log(f"   pas {it}/{a.steps} | " + " | ".join(f"{k_} : ouïe {np.nanmean(np.array(x)[:, 1]):.3f} toucher {np.nanmean(np.array(x)[:, 2]):.3f} bras {np.nanmean(np.array(x)[:, 3]):.3f}" for k_, x in sorted(R.items())) + f" | {time.time() - t_:.0f}s"); R = {}
+                    log(f"   pas {it}/{a.steps} | " + " | ".join(f"{k_} : images {np.nanmean(np.array(x)[:, 0]) if np.isfinite(np.array(x)[:, 0]).any() else float('nan'):.3f} ouïe {np.nanmean(np.array(x)[:, 1]):.3f} toucher {np.nanmean(np.array(x)[:, 2]):.3f} bras {np.nanmean(np.array(x)[:, 3]):.3f}" for k_, x in sorted(R.items())) + f" | {time.time() - t_:.0f}s"); R = {}
                 if it % 1000 == 0 or it == a.steps: torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out)
-                if it % a.every == 0 or it == a.steps: evalue(it)
+                if it % a.every == 0 or it == a.steps: evalue(it); torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out.replace(".pt", f"_{it}.pt"))   # une copie par relevé (avant : une seule, écrasée)
                 if it >= a.steps: break
             if it >= a.steps: break
     pool.terminate(); log(f"fini : {a.out} | total {time.time() - t_:.0f}s")
