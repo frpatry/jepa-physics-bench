@@ -33,7 +33,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
     p.add_argument("--every", type=int, default=2000); p.add_argument("--vary", type=float, default=-1, help="part de gestes PLUS VARIÉS dans les films (segments droits, poussées courtes et fortes) ; -1 = monde du bébé"); p.add_argument("--p_out", type=float, default=-1, help="part des films où la table déborde du champ ; -1 = monde du bébé")
-    p.add_argument("--fill_vis", type=int, default=0, help="1 : en film à trou il remplit AUSSI les cases des images du milieu (objet et main), pas seulement ouïe / toucher / bras : le bras rempli et le trajet de l'objet sortent du même remplissage (15 déc.)"); p.add_argument("--repos", type=float, default=0.0, help="part de films de REPOS : sa main ne fait rien de tout le film, une fois sur deux près d'un objet (av_world0 repos)"); p.add_argument("--chain", type=float, default=0.0, help="part de films « jeu enchaîné » : pousse, s'éloigne, revient, repousse le même objet (av_world0 chain)"); p.add_argument("--contour", type=float, default=0.0, help="part de gestes « faire le tour d'un objet puis pousser » dans les films (av_world0 contour)"); p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--ferme", type=float, default=0.0, help="part des tirages « YEUX FERMÉS » (16 déc., idée user) : il voit le début, puis ne reçoit que son toucher, son bras et son ouïe (avec ses gestes) et doit remplir les CASES des images qu'il n'a pas vues : le passage sens -> image. Jeu libre inchangé, un sens manque un instant."); p.add_argument("--fill_vis", type=int, default=0, help="1 : en film à trou il remplit AUSSI les cases des images du milieu (objet et main), pas seulement ouïe / toucher / bras : le bras rempli et le trajet de l'objet sortent du même remplissage (15 déc.)"); p.add_argument("--repos", type=float, default=0.0, help="part de films de REPOS : sa main ne fait rien de tout le film, une fois sur deux près d'un objet (av_world0 repos)"); p.add_argument("--chain", type=float, default=0.0, help="part de films « jeu enchaîné » : pousse, s'éloigne, revient, repousse le même objet (av_world0 chain)"); p.add_argument("--contour", type=float, default=0.0, help="part de gestes « faire le tour d'un objet puis pousser » dans les films (av_world0 contour)"); p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -103,11 +103,16 @@ def main():
                     f" | trajet de la main : direction {np.nanmean(cos[m]):+.2f}, ampleur {nrm(dp)[m].mean() / max(nrm(dt)[m].mean(), 1e-6):.0%}"
                     f" | contact : senti dans {ct[m].any(1).mean():.0%} des films, annoncé dans {(tc[m] > 0.5).any(1).mean():.0%} ; bon moment (accord image par image) {auc(tc[m].ravel(), ct[m].ravel()):.2f}")
         with torch.no_grad():                                         # L'OBJET (relevé du 16 déc.) : vrais gestes depuis l'image 3 -> où est l'objet 1, 4, 8 images plus tard ; et, s'il remplit les images, où est-il au milieu du film
-            t0 = 3; ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; q = {h: [] for h in (0, 1, 4, 8)}; qm = []; e = T - 1
+            t0 = 3; ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; q = {h: [] for h in (0, 1, 4, 8)}; qm = []; e = T - 1; qf, q2 = [], []
+            sm = torch.from_numpy(md[ti0] != 0).to(dev); tv0 = np.where((md == 0) & (fr > t0) & (fr <= t0 + 8))[0]; v8 = torch.from_numpy(fr[tv0] == t0 + 8).to(dev)
             for b, _, _, _ in EV:
                 for i in range(0, 250, 50):
                     tok, tokn, cmd = toks({k_: x[i:i + 50] for k_, x in b.items()}); B = len(tok); ci = torch.from_numpy(np.where(fr <= t0)[0]).to(dev).expand(B, -1); ti = torch.from_numpy(ti0).to(dev).expand(B, -1)
-                    with ac(): z = F.layer_norm(tgt(tok, allN.expand(B, -1)).float(), (d,)); pr = pred(baby.context(_gather(tok, ci), ci), ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci).float()
+                    with ac():
+                        z = F.layer_norm(tgt(tok, allN.expand(B, -1)).float(), (d,)); c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); ctx = baby.context(_gather(tok, ci), ci); pr = pred(ctx, ti, c3, ci).float()
+                        ci2 = torch.cat([ci, ti[:, sm]], 1); tv = torch.from_numpy(tv0).to(dev).expand(B, -1); nci = ci.size(1)
+                        qf.append(pred(baby.context(_gather(tok, ci2), ci2), tv, c3, ci2).float()[:, v8].half().cpu())                                  # yeux fermés, VRAIS sens des images 4..11
+                        q2.append(pred(torch.cat([ctx[:, :nci], pr[:, sm].to(ctx.dtype), ctx[:, nci:]], 1), tv, c3, ci2).float()[:, v8].half().cpu())   # deux temps : ses sens IMAGINÉS mis à la place des vrais
                     q[0].append(z[:, VI[t0]].half().cpu())
                     for h in (1, 4, 8): q[h].append(pr[:, torch.from_numpy((md[ti0] == 0) & (fr[ti0] == t0 + h)).to(dev)].half().cpu())
                     if a.fill_vis: pf, _, tj = fill(tok, tokn, cmd, 0, e, [e, 0]); qm.append(pf.float()[:, torch.from_numpy((md[tj] == 0) & (fr[tj] == 7)).to(dev)].half().cpu())
@@ -116,6 +121,10 @@ def main():
                 ph = fo(torch.cat(q[h])).numpy(); dr = OB[:, t0 + h] - OB[:, t0]; di = ph - p0; big = 1.0 if h == 1 else 4.0; m = np.isfinite(dr).all(-1) & (nrm(dr) > big); s0 = np.isfinite(dr).all(-1) & (nrm(dr) < 0.3)
                 out.append(f"{h} image{'s' if h > 1 else ''} plus tard, poussé de plus de {big:g} px ({int(m.sum())} films, réel {nrm(dr)[m].mean() if m.any() else float('nan'):.1f} px) : part du vrai déplacement {float((di[m] * dr[m]).sum() / max((dr[m] ** 2).sum(), 1e-6)):+.0%}, direction {float(np.mean((di[m] * dr[m]).sum(-1) / (nrm(di[m]) * nrm(dr[m]) + 1e-9))) if m.any() else float('nan'):+.2f} ; pas bougé : lu déplacé de {nrm(di)[s0].mean() if s0.any() else float('nan'):.1f} px")
             log("   OBJET avec les VRAIS gestes (lu dans les cases imaginées) | " + " | ".join(out))
+            dr = OB[:, t0 + 8] - OB[:, t0]; m = np.isfinite(dr).all(-1) & (nrm(dr) > 4); s0 = np.isfinite(dr).all(-1) & (nrm(dr) < 0.3); o2 = []
+            for nm, Q in (("YEUX FERMÉS avec ses VRAIS sens (toucher, bras, ouïe des images 4..11)", qf), ("DEUX TEMPS : il imagine ses sens, puis yeux fermés avec ces sens imaginés", q2)):
+                di = fo(torch.cat(Q)).numpy() - p0; o2.append(f"{nm} : part du vrai déplacement {float((di[m] * dr[m]).sum() / max((dr[m] ** 2).sum(), 1e-6)):+.0%}, direction {float(np.mean((di[m] * dr[m]).sum(-1) / (nrm(di[m]) * nrm(dr[m]) + 1e-9))):+.2f}, erreur {nrm(di - dr)[m].mean():.1f} px ; pas bougé : lu déplacé de {nrm(di)[s0].mean():.1f} px")
+            log(f"   OBJET 8 images plus tard, poussé de plus de 4 px ({int(m.sum())} films) | " + " | ".join(o2))
             if a.fill_vis:
                 pm = fo(torch.cat(qm)).numpy(); dr = OB[:, e] - OB[:, 0]; m = np.isfinite(dr).all(-1) & (nrm(dr) > 4); sh = lambda P: float(((P[m] - OB[m, 0]) * dr[m]).sum() / max((dr[m] ** 2).sum(), 1e-6))
                 log(f"   OBJET dans le FILM REMPLI (variante B, image 7 sur {e}, poussé de plus de 4 px, {int(m.sum())} films) : part du chemin départ -> but {sh(pm):+.0%} (vrai objet {sh(OB[:, 7]):+.0%}) | erreur de position {nrm(pm - OB[:, 7])[m].mean():.1f} px")
@@ -123,6 +132,7 @@ def main():
 
     evalue(0); jobs = []; seed = 70_000_000; it = 0; R = {}
     def draw():
+        if rng.random() < a.ferme: t0 = int(rng.integers(1, 5)); return "yeux fermés", t0, int(rng.integers(t0 + 4, T)), None
         if rng.random() < a.share:
             if rng.random() >= a.share_b: t0 = int(rng.integers(1, 5)); e = int(rng.integers(t0 + 4, T)); return "trou A", t0, e, [e]
             e = int(rng.integers(4, T)); return "trou B", 0, e, [e, 0]
@@ -142,6 +152,10 @@ def main():
                 with torch.no_grad(), ac(): tok, tokn, cmd = toks(bb); z = F.layer_norm(tgt(tok, allN.expand(a.bs, -1)).float(), (d,))
                 if kind == "suite":                                  # ancienne devinette : imagine la suite (tous les sens) avec tes gestes
                     ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; ci = torch.from_numpy(np.where(fr <= t0)[0]).to(dev).expand(a.bs, -1); ti = torch.from_numpy(ti0).to(dev).expand(a.bs, -1)
+                    with torch.no_grad(), ac(): ctx = baby.context(_gather(tok, ci), ci)
+                    with ac(): pr = pred(ctx, ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci)
+                elif kind == "yeux fermés":                          # début vu ; ensuite seulement ses sens (et ses gestes) -> les cases des images non vues
+                    ti0 = np.where((md == 0) & (fr > t0) & (fr <= e))[0]; ci = torch.from_numpy(np.where((fr <= t0) | ((md != 0) & (fr <= e)))[0]).to(dev).expand(a.bs, -1); ti = torch.from_numpy(ti0).to(dev).expand(a.bs, -1)
                     with torch.no_grad(), ac(): ctx = baby.context(_gather(tok, ci), ci)
                     with ac(): pr = pred(ctx, ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci)
                 else: pr, ti, ti0 = fill(tok, tokn, cmd, t0, e, nh)
