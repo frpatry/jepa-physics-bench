@@ -17,7 +17,7 @@ from av_trou_train import wrap
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=12); p.add_argument("--t0", type=int, default=3); p.add_argument("--vary", type=float, default=0.5); p.add_argument("--hs", type=str, default="4,8", help="horizons mesurés, en images (1 = une seule image plus tard ; seuils de poussée adaptés aux petits horizons)")
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=12); p.add_argument("--t0", type=int, default=3); p.add_argument("--vary", type=float, default=0.5); p.add_argument("--seuils", type=str, default="", help="ex. 4,6,8 : groupes « objet poussé de plus de … px » à la place des groupes habituels (la finesse est-elle en cause ?)"); p.add_argument("--hs", type=str, default="4,8", help="horizons mesurés, en images (1 = une seule image plus tard ; seuils de poussée adaptés aux petits horizons)")
     p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -56,7 +56,8 @@ def main():
         f = t0 + h; mvo = (PO[:, f] - PO[:, t0]).norm(dim=-1); mvh = (HA[:, f] - HA[:, t0]).norm(dim=-1); q0o, q0h = fo(Z0), fh(Z0)
         log(f"\n=== {h} IMAGES PLUS TARD (image {t0} -> image {f})")
         big = {1: 1.0, 2: 2.0}.get(h, 4.0); mid = 0.4 * big; fx = lambda x: f"{x:g}".replace(".", ",")   # à 1 ou 2 images un objet ne peut pas avoir fait 4 px : seuils plus petits
-        for nm, Y, q0, fq, G in (("OBJET", PO, q0o, fo, ((f"poussé de plus de {fx(big)} px", mvo > big), (f"poussé de {fx(mid)} à {fx(big)} px", (mvo >= mid) & (mvo <= big)), ("pas bougé (< 0,3 px)", mvo < 0.3))), ("MAIN (ce qu'elle sait déjà)", HA, q0h, fh, ((f"déplacée de plus de {fx(big)} px", mvh > big),))):
+        GS = tuple((f"poussé de plus de {fx(float(x))} px", mvo > float(x)) for x in a.seuils.split(",")) + (("pas bougé (< 0,3 px)", mvo < 0.3),) if a.seuils else None
+        for nm, Y, q0, fq, G in (("OBJET", PO, q0o, fo, GS or ((f"poussé de plus de {fx(big)} px", mvo > big), (f"poussé de {fx(mid)} à {fx(big)} px", (mvo >= mid) & (mvo <= big)), ("pas bougé (< 0,3 px)", mvo < 0.3))), ("MAIN (ce qu'elle sait déjà)", HA, q0h, fh, ((f"déplacée de plus de {fx(big)} px", mvh > big),))):
             for gn, gm in G:
                 m = te & gm
                 if int(m.sum()) < 10: log(f"   {nm}, {gn} : {int(m.sum())} films (trop peu)"); continue
