@@ -143,7 +143,7 @@ def main():
             e = int(rng.integers(4, T)); return "trou B", 0, e, [e, 0]
         return "suite", int(rng.integers(3, T - 2)), None, None
     while it < a.steps:
-        while len(jobs) < 6: jobs.append(pool.apply_async(_gen, ((seed, wkw, T),))); seed += 1
+        while len(jobs) < max(6, 2 * a.workers): jobs.append(pool.apply_async(_gen, ((seed, wkw, T),))); seed += 1
         w = jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"]); senti = b["TOUCH"].abs().sum(-1) > 0
         for _ in range(a.reuse):
             perm = torch.randperm(n_)
