@@ -10,7 +10,7 @@ MESURE tous les --every pas (instruments : sondes linéaires latent du bras -> m
   films où l'objet N'A PAS bougé : annonce-t-il un contact à tort ?
   python av_trou_sens.py --ckpt .../bebe5loc_0e_70k.pt --out /kaggle/working/trou_sens.pt
 """
-import argparse, copy, math, time, multiprocessing as mp
+import argparse, copy, math, os, time, multiprocessing as mp
 import numpy as np, torch, torch.nn.functional as F
 import av_phase0
 from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H
@@ -33,7 +33,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=18000); p.add_argument("--bs", type=int, default=48); p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
     p.add_argument("--every", type=int, default=2000); p.add_argument("--vary", type=float, default=-1, help="part de gestes PLUS VARIÉS dans les films (segments droits, poussées courtes et fortes) ; -1 = monde du bébé"); p.add_argument("--p_out", type=float, default=-1, help="part des films où la table déborde du champ ; -1 = monde du bébé")
-    p.add_argument("--ferme", type=float, default=0.0, help="part des tirages « YEUX FERMÉS » (16 déc., idée user) : il voit le début, puis ne reçoit que son toucher, son bras et son ouïe (avec ses gestes) et doit remplir les CASES des images qu'il n'a pas vues : le passage sens -> image. Jeu libre inchangé, un sens manque un instant."); p.add_argument("--fill_vis", type=int, default=0, help="1 : en film à trou il remplit AUSSI les cases des images du milieu (objet et main), pas seulement ouïe / toucher / bras : le bras rempli et le trajet de l'objet sortent du même remplissage (15 déc.)"); p.add_argument("--repos", type=float, default=0.0, help="part de films de REPOS : sa main ne fait rien de tout le film, une fois sur deux près d'un objet (av_world0 repos)"); p.add_argument("--chain", type=float, default=0.0, help="part de films « jeu enchaîné » : pousse, s'éloigne, revient, repousse le même objet (av_world0 chain)"); p.add_argument("--contour", type=float, default=0.0, help="part de gestes « faire le tour d'un objet puis pousser » dans les films (av_world0 contour)"); p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--lr_floor", type=float, default=0.0, help="la vitesse d'apprentissage descend en cosinus jusqu'à cette part de sa valeur (0 = jusqu'à zéro, comme avant) : avec 0.3 un palier en fin de course veut dire quelque chose"); p.add_argument("--resume", type=int, default=0, help="1 : repart de l'état complet <out>_etat.pt s'il existe (imagination, optimiseur, vitesse, tirages, numéro de film) -> pas de sursaut à la reprise"); p.add_argument("--ferme", type=float, default=0.0, help="part des tirages « YEUX FERMÉS » (16 déc., idée user) : il voit le début, puis ne reçoit que son toucher, son bras et son ouïe (avec ses gestes) et doit remplir les CASES des images qu'il n'a pas vues : le passage sens -> image. Jeu libre inchangé, un sens manque un instant."); p.add_argument("--fill_vis", type=int, default=0, help="1 : en film à trou il remplit AUSSI les cases des images du milieu (objet et main), pas seulement ouïe / toucher / bras : le bras rempli et le trajet de l'objet sortent du même remplissage (15 déc.)"); p.add_argument("--repos", type=float, default=0.0, help="part de films de REPOS : sa main ne fait rien de tout le film, une fois sur deux près d'un objet (av_world0 repos)"); p.add_argument("--chain", type=float, default=0.0, help="part de films « jeu enchaîné » : pousse, s'éloigne, revient, repousse le même objet (av_world0 chain)"); p.add_argument("--contour", type=float, default=0.0, help="part de gestes « faire le tour d'un objet puis pousser » dans les films (av_world0 contour)"); p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -51,7 +51,7 @@ def main():
     pred = wrap(baby.pred, d).to(dev).train()
     if a.init: pred.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["pred"]); log(f"reprise de {a.init}")
     opt = torch.optim.AdamW(pred.parameters(), a.lr, weight_decay=0.01)
-    sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * 0.5 * (1 + math.cos(math.pi * min(i, a.steps) / a.steps)))
+    sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * (a.lr_floor + (1 - a.lr_floor) * 0.5 * (1 + math.cos(math.pi * min(i, a.steps) / a.steps))))
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     log(f"paramètres qui apprennent : imagination {sum(q.numel() for q in pred.parameters() if q.requires_grad) / 1e6:.2f} M")
     log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main ; variante B {a.share_b:.0%} ; films sans contact {a.calme:.0%} ; monde {wkw}")
@@ -130,7 +130,12 @@ def main():
                 log(f"   OBJET dans le FILM REMPLI (variante B, image 7 sur {e}, poussé de plus de 4 px, {int(m.sum())} films) : part du chemin départ -> but {sh(pm):+.0%} (vrai objet {sh(OB[:, 7]):+.0%}) | erreur de position {nrm(pm - OB[:, 7])[m].mean():.1f} px")
         pred.train()
 
-    evalue(0); jobs = []; seed = 70_000_000; it = 0; R = {}
+    jobs = []; seed = 70_000_000; it = 0; R = {}; etat = a.out.replace(".pt", "_etat.pt")
+    if a.resume and os.path.exists(etat):
+        ck = torch.load(etat, map_location=dev, weights_only=False); pred.load_state_dict(ck["pred"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"]); scaler.load_state_dict(ck["scaler"]); it = ck["it"]; seed = ck["seed"]; rng.bit_generator.state = ck["rng"]; torch.set_rng_state(ck["trng"])
+        log(f"REPRISE de l'état complet au pas {it} (film n° {seed}, vitesse {sch.get_last_lr()[0]:.2e})")
+    else: evalue(0)
+    def sauve(): torch.save({"pred": pred.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "scaler": scaler.state_dict(), "it": it, "seed": seed, "rng": rng.bit_generator.state, "trng": torch.get_rng_state(), "share": a.share}, etat + ".tmp"); os.replace(etat + ".tmp", etat)
     def draw():
         if rng.random() < a.ferme: t0 = int(rng.integers(1, 5)); return "yeux fermés", t0, int(rng.integers(t0 + 4, T)), None
         if rng.random() < a.share:
@@ -164,7 +169,7 @@ def main():
                 R.setdefault(kind, []).append([float(per[k_].detach()) if k_ in per else float("nan") for k_ in range(4)])
                 if it % 500 == 0:
                     log(f"   pas {it}/{a.steps} | " + " | ".join(f"{k_} : images {np.nanmean(np.array(x)[:, 0]) if np.isfinite(np.array(x)[:, 0]).any() else float('nan'):.3f} ouïe {np.nanmean(np.array(x)[:, 1]):.3f} toucher {np.nanmean(np.array(x)[:, 2]):.3f} bras {np.nanmean(np.array(x)[:, 3]):.3f}" for k_, x in sorted(R.items())) + f" | {time.time() - t_:.0f}s"); R = {}
-                if it % 1000 == 0 or it == a.steps: torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out)
+                if it % 1000 == 0 or it == a.steps: torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out); sauve()
                 if it % a.every == 0 or it == a.steps: evalue(it); torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out.replace(".pt", f"_{it}.pt"))   # une copie par relevé (avant : une seule, écrasée)
                 if it >= a.steps: break
             if it >= a.steps: break
