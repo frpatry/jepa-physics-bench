@@ -132,7 +132,7 @@ def main():
 
     jobs = []; seed = 70_000_000; it = 0; R = {}; etat = a.out.replace(".pt", "_etat.pt")
     if a.resume and os.path.exists(etat):
-        ck = torch.load(etat, map_location=dev, weights_only=False); pred.load_state_dict(ck["pred"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"]); scaler.load_state_dict(ck["scaler"]); it = ck["it"]; seed = ck["seed"]; rng.bit_generator.state = ck["rng"]; torch.set_rng_state(ck["trng"])
+        ck = torch.load(etat, map_location=dev, weights_only=False); pred.load_state_dict(ck["pred"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"]); scaler.load_state_dict(ck["scaler"]); it = ck["it"]; seed = ck["seed"]; rng.bit_generator.state = ck["rng"]; torch.set_rng_state(ck["trng"].cpu())
         log(f"REPRISE de l'état complet au pas {it} (film n° {seed}, vitesse {sch.get_last_lr()[0]:.2e})")
     else: evalue(0)
     def sauve(): torch.save({"pred": pred.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "scaler": scaler.state_dict(), "it": it, "seed": seed, "rng": rng.bit_generator.state, "trng": torch.get_rng_state(), "share": a.share}, etat + ".tmp"); os.replace(etat + ".tmp", etat)
