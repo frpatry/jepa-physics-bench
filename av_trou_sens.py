@@ -9,6 +9,11 @@ MESURE tous les --every pas (instruments : sondes linéaires latent du bras -> m
   films où l'objet A BOUGÉ entre le début et la fin : le bras rempli passe-t-il par l'objet ? le toucher rempli annonce-t-il le contact au bon moment ?
   films où l'objet N'A PAS bougé : annonce-t-il un contact à tort ?
   python av_trou_sens.py --ckpt .../bebe5loc_0e_70k.pt --out /kaggle/working/trou_sens.pt
+SES PROPRES ESSAIS (--soi, 25 déc. 2026, idée user : un bébé passe DE LUI-MÊME du geste grossier au geste fin) : une part des films d'entraînement
+vient de LUI. Dans une scène du monde jouable (même physique, 1 objet), un petit jeu libre donne une fin VÉCUE ; on repart du même départ, il
+remplit son bras vers cette fin (son imagination du moment, lue par le lecteur de son sens du bras) et exécute, avec un TREMBLEMENT du corps fort au
+début puis faible. Le film de CET essai, réussi ou non, rejoint les films d'entraînement (mêmes devinettes, cibles = latents du film vraiment
+vécu ; aucune étiquette, aucune imitation, rien n'est trié). La part de ses essais monte (--soi0 -> --soi) pendant que le tremblement descend.
 """
 import argparse, copy, math, os, time, multiprocessing as mp
 import numpy as np, torch, torch.nn.functional as F
@@ -18,10 +23,53 @@ from av_world0 import gen_world0, VIEW
 from av_resume import ridge
 from av_resume_fin import cell_fit
 from av_trou_train import wrap
+from av_plan0 import Push0, VMAX
+from av_phase0 import KEYS
 
 
 def _gen(job):
     seed, wkw, T = job; return to_np([gen_world0(256, "0e", T, H, seed=seed, nohand=True, **wkw)])
+
+
+def _soi_env(ep, wkw, T):
+    """une scène pour SES essais : monde jouable (physique de ses films, 1 objet) ; main près de l'objet (2 scènes sur 3) ou loin (1 sur 3) ;
+    T-1 gestes minuscules pour que ses sens aient un passé. Toujours la même scène pour le même numéro (elle est rejouée à l'identique)."""
+    env = Push0(ep, damp=wkw.get("damp", 0.0), echo=wkw.get("echo", 0.0), shape_phys=bool(wkw.get("shape_phys", False)), L=3 * T + 2, hd=(0.3, 0.65) if ep % 3 == 0 else None)
+    r = np.random.default_rng(40_000 + ep)
+    for k in range(T - 1): env.step(np.clip(r.normal(0, 0.03, 2), -VMAX, VMAX), render=k == T - 2)
+    return env
+
+
+def _soi_scene(job):
+    """étape 1 (ouvrier) : la scène vue au départ (image SANS sa main + ses sens) et une fin VÉCUE (petit jeu libre de T-1 gestes : la main va vers un
+    point tiré près de l'objet, vitesse et durée tirées, parfois s'arrête -> parfois l'objet bouge, parfois non). Le film de ce jeu libre n'est PAS gardé."""
+    ep0, n, wkw, T = job; e = T - 1; out = {k: [] for k in KEYS}; PF = []
+    for ep in range(ep0, ep0 + n):
+        env = _soi_env(ep, wkw, T); b = env.batch(env.t); X = b["X"].numpy().copy(); X[0, 0] = (env.XN[env.t] * 255).round().astype(np.uint8)
+        r = np.random.default_rng(60_000 + ep); left = 0
+        for _ in range(e):
+            if left <= 0: cible = env.P + r.normal(0, 0.12, 2); vit = float(np.exp(r.uniform(np.log(0.008), np.log(0.07)))); left = int(r.integers(2, 9)); arret = r.random() < 0.15
+            dd = cible - env.Hp; g = np.zeros(2) if arret else dd / (np.linalg.norm(dd) + 1e-9) * min(vit, float(np.linalg.norm(dd)))
+            env.step(np.clip(g + r.normal(0, 0.004, 2), -VMAX, VMAX).astype(np.float32), render=False); left -= 1
+        X[0, e] = (env.frame(env.P, env.Hp, ang=env.ang, hand=False) * 255).round().astype(np.uint8); PF.append(env.P.copy()); out["X"].append(X)
+        for k in KEYS[1:]: out[k].append(b[k].numpy())
+    return {**{k: np.concatenate(x) for k, x in out.items()}, "PF": np.stack(PF)}
+
+
+def _soi_joue(job):
+    """étape 2 (ouvrier) : même scène, il exécute SON bras rempli (geste = point suivant du bras rempli − où il sent sa main) + le tremblement du
+    corps (bruit lissé, force tirée par essai entre S/4 et S). -> le film vraiment vécu de cet essai (T images) + relevés (instruments)."""
+    ep0, wkw, T, plans, S, PF = job; e = T - 1; out = {k: [] for k in KEYS + ("XNH",)}; rel = []
+    for i, ep in enumerate(range(ep0, ep0 + len(plans))):
+        env = _soi_env(ep, wkw, T); P0 = env.P.copy(); r = np.random.default_rng(50_000 + ep); sg = S * float(np.exp(r.uniform(np.log(0.25), 0.0))); nz = np.zeros(2)
+        for k in range(e):
+            nz = 0.7 * nz + 0.714 * r.normal(0, sg, 2); env.step(np.clip(plans[i, k] - env.PROP[env.t, :2] + nz, -VMAX, VMAX).astype(np.float32))
+        b = env.batch(T - 1); out["XNH"].append((env.XN[T - 1:2 * T - 1][None] * 255).round().astype(np.uint8))
+        for k in KEYS: out[k].append(b[k].numpy())
+        rel.append([np.linalg.norm(env.P - P0) * H, np.linalg.norm(P0 - PF[i]) * H, np.linalg.norm(env.P - PF[i]) * H, float((np.abs(env.TOUCH[T:2 * T - 1]).sum(-1) > 0).any())])
+    out = {k: np.concatenate(x) for k, x in out.items()}
+    for k in ("TOUCH", "PROP", "CMD"): out[k] = out[k].astype(np.float32)
+    return out, np.array(rel, np.float32)
 
 
 def auc(s, y):
@@ -34,8 +82,11 @@ def main():
     p.add_argument("--share", type=float, default=0.8, help="part des tirages « film à trou » (le reste : imagine la suite avec tes gestes)"); p.add_argument("--reuse", type=int, default=2); p.add_argument("--workers", type=int, default=3)
     p.add_argument("--every", type=int, default=2000); p.add_argument("--vary", type=float, default=-1, help="part de gestes PLUS VARIÉS dans les films (segments droits, poussées courtes et fortes) ; -1 = monde du bébé"); p.add_argument("--p_out", type=float, default=-1, help="part des films où la table déborde du champ ; -1 = monde du bébé")
     p.add_argument("--mesure_monde", default="", help="BULLETIN (25 déc.) : ne fait QUE la mesure (aucun entraînement, rien n'est écrit), sur un monde de mesure modifié : « seul » = l'objet bouge tout seul (p_auto 1), « parent » = la main d'un parent le pousse (p_parent 1), « coup » = poussées extérieures (kick 1), « bebe » = le monde de mesure habituel"); p.add_argument("--push", type=float, default=-1, help="part du JEU DE POUSSÉE dans les films d'entraînement (-1 = monde du bébé, 1.0) ; les films de mesure gardent le monde du bébé"); p.add_argument("--pause", type=int, default=-1, help="1 : rallume la « pause pour regarder » après un contact (3 à 6 images sans bouger) dans les films d'entraînement ; -1 = monde du bébé (éteinte)"); p.add_argument("--sched_steps", type=int, default=0, help="longueur de la descente de la vitesse d'apprentissage (0 = --steps) : la fixer permet de rallonger --steps plus tard sans que la vitesse remonte"); p.add_argument("--lr_floor", type=float, default=0.0, help="la vitesse d'apprentissage descend en cosinus jusqu'à cette part de sa valeur (0 = jusqu'à zéro, comme avant) : avec 0.3 un palier en fin de course veut dire quelque chose"); p.add_argument("--resume", type=int, default=0, help="1 : repart de l'état complet <out>_etat.pt s'il existe (imagination, optimiseur, vitesse, tirages, numéro de film) -> pas de sursaut à la reprise"); p.add_argument("--ferme", type=float, default=0.0, help="part des tirages « YEUX FERMÉS » (16 déc., idée user) : il voit le début, puis ne reçoit que son toucher, son bras et son ouïe (avec ses gestes) et doit remplir les CASES des images qu'il n'a pas vues : le passage sens -> image. Jeu libre inchangé, un sens manque un instant."); p.add_argument("--fill_vis", type=int, default=0, help="1 : en film à trou il remplit AUSSI les cases des images du milieu (objet et main), pas seulement ouïe / toucher / bras : le bras rempli et le trajet de l'objet sortent du même remplissage (15 déc.)"); p.add_argument("--repos", type=float, default=0.0, help="part de films de REPOS : sa main ne fait rien de tout le film, une fois sur deux près d'un objet (av_world0 repos)"); p.add_argument("--chain", type=float, default=0.0, help="part de films « jeu enchaîné » : pousse, s'éloigne, revient, repousse le même objet (av_world0 chain)"); p.add_argument("--contour", type=float, default=0.0, help="part de gestes « faire le tour d'un objet puis pousser » dans les films (av_world0 contour)"); p.add_argument("--share_b", type=float, default=0.5, help="part de la variante B parmi les films à trou"); p.add_argument("--calme", type=float, default=0.0, help="part des films à trou SANS contact senti dans le trou (il apprend à ne pas toucher quand rien ne doit bouger)"); p.add_argument("--init", default="", help="reprendre une imagination déjà entraînée"); p.add_argument("--sens_w", type=str, default="0.1,0.5,1", help="poids de l'ouïe, du toucher, du bras dans la devinette (le bras est le sens qui dit où aller)"); p.add_argument("--contact", type=int, default=1, help="1 : la devinette ne se joue que sur des films où il SENT un contact dans le trou (son propre toucher, pas une étiquette)"); p.add_argument("--lots", type=int, default=6); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--soi", type=float, default=0.0, help="SES PROPRES ESSAIS : part visée (à la fin) des pas d'entraînement faits sur des films de ses essais ; 0 = éteint (comme avant)"); p.add_argument("--soi0", type=float, default=0.2, help="part de ses essais au tout début"); p.add_argument("--soi_ramp", type=int, default=150000, help="nombre de pas pour passer de --soi0 à --soi et du gros tremblement au petit")
+    p.add_argument("--soi_bruit", type=float, default=0.05, help="tremblement du corps au début (par geste, en unités : 0.05 = 1,6 px ; geste maximal 0.1)"); p.add_argument("--soi_bruit1", type=float, default=0.006, help="tremblement à la fin"); p.add_argument("--soi_n", type=int, default=256, help="essais par lot"); p.add_argument("--soi_reuse", type=int, default=2, help="passages sur un lot de ses essais"); p.add_argument("--soi_workers", type=int, default=0, help="ouvriers pour ses essais (0 = un tiers de --workers)")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
+    pool2 = mp.get_context("fork").Pool(a.soi_workers or max(2, a.workers // 3)) if a.soi > 0 else None   # ouvriers de SES essais (file à part : pas d'attente derrière les films du babillage)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
     for q in list(baby.parameters()) + list(tgt.parameters()): q.requires_grad_(False)
@@ -133,13 +184,26 @@ def main():
                 log(f"   OBJET dans le FILM REMPLI (variante B, image 7 sur {e}, poussé de plus de 4 px, {int(m.sum())} films) : part du chemin départ -> but {sh(pm):+.0%} (vrai objet {sh(OB[:, 7]):+.0%}) | erreur de position {nrm(pm - OB[:, 7])[m].mean():.1f} px")
         pred.train()
 
+    p_soi = lambda i: a.soi0 + (a.soi - a.soi0) * min(1.0, i / max(1, a.soi_ramp)); bruit = lambda i: a.soi_bruit1 + (a.soi_bruit - a.soi_bruit1) * max(0.0, 1 - i / max(1, a.soi_ramp))
+    def soi_plan(sc):                                                # SES essais : il remplit son bras (variante B : 1 image sans sa main + ses sens, la fin vécue sans main) -> points du bras, en unités
+        e = T - 1; cm = (fr <= 0) | ((md == 0) & (fr == e)); out = []; pred.eval()
+        with torch.no_grad():
+            for i in range(0, len(sc["X"]), 64):
+                tok, cmd = to_tok0({k_: torch.from_numpy(sc[k_][i:i + 64]) for k_ in KEYS}, st, v, P_, dev); B = len(tok)
+                ci = torch.from_numpy(np.where(cm)[0]).to(dev).expand(B, -1); ti = torch.from_numpy(arm[1:e + 1]).to(dev).expand(B, -1)
+                c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, 1:, :2] = 0; c3[:, 1:, 2] = 1
+                with ac(): pr = pred(baby.context(_gather(tok, ci), ci), ti, c3, ci)
+                out.append(fh(pr.float().flatten(0, 1).cpu()).view(B, e, 2).numpy() / H)
+        pred.train(); return np.concatenate(out)
+    s1, s2, sseed, st_soi, st_tot, SS, CH = [], [], 1_000_000, 0, 0, [], 16   # scènes en préparation, essais en cours, n° de la prochaine scène (les tests jouent sur des n° < 1 000 000), pas faits sur ses films / en tout, relevés
+    if a.soi > 0: log(f"SES PROPRES ESSAIS : part des pas {a.soi0:.0%} -> {a.soi:.0%} et tremblement {a.soi_bruit * H:.1f} -> {a.soi_bruit1 * H:.2f} px par geste en {a.soi_ramp} pas ; lots de {a.soi_n} essais, {a.soi_reuse} passages ; rien n'est trié, aucun essai n'est jeté")
     jobs = []; seed = 70_000_000; it = 0; R = {}; etat = a.out.replace(".pt", "_etat.pt")
     if a.resume and os.path.exists(etat):
-        ck = torch.load(etat, map_location=dev, weights_only=False); pred.load_state_dict(ck["pred"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"]); scaler.load_state_dict(ck["scaler"]); it = ck["it"]; seed = ck["seed"]; rng.bit_generator.state = ck["rng"]; torch.set_rng_state(ck["trng"].cpu())
+        ck = torch.load(etat, map_location=dev, weights_only=False); pred.load_state_dict(ck["pred"]); opt.load_state_dict(ck["opt"]); sch.load_state_dict(ck["sch"]); scaler.load_state_dict(ck["scaler"]); it = ck["it"]; seed = ck["seed"]; sseed = ck.get("sseed", sseed); rng.bit_generator.state = ck["rng"]; torch.set_rng_state(ck["trng"].cpu())
         log(f"REPRISE de l'état complet au pas {it} (film n° {seed}, vitesse {sch.get_last_lr()[0]:.2e})")
     else: evalue(0)
-    if a.mesure_monde: log(f"MESURE SEULE (monde « {a.mesure_monde} ») : terminé"); pool.terminate(); return
-    def sauve(): torch.save({"pred": pred.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "scaler": scaler.state_dict(), "it": it, "seed": seed, "rng": rng.bit_generator.state, "trng": torch.get_rng_state(), "share": a.share}, etat + ".tmp"); os.replace(etat + ".tmp", etat)
+    if a.mesure_monde: log(f"MESURE SEULE (monde « {a.mesure_monde} ») : terminé"); pool.terminate(); pool2 and pool2.terminate(); return
+    def sauve(): torch.save({"pred": pred.state_dict(), "opt": opt.state_dict(), "sch": sch.state_dict(), "scaler": scaler.state_dict(), "it": it, "seed": seed, "rng": rng.bit_generator.state, "trng": torch.get_rng_state(), "share": a.share, "sseed": sseed}, etat + ".tmp"); os.replace(etat + ".tmp", etat)
     def draw():
         if rng.random() < a.ferme: t0 = int(rng.integers(1, 5)); return "yeux fermés", t0, int(rng.integers(t0 + 4, T)), None
         if rng.random() < a.share:
@@ -148,8 +212,16 @@ def main():
         return "suite", int(rng.integers(3, T - 2)), None, None
     while it < a.steps:
         while len(jobs) < max(6, 2 * a.workers): jobs.append(pool.apply_async(_gen, ((seed, wkw, T),))); seed += 1
-        w = jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"]); senti = b["TOUCH"].abs().sum(-1) > 0
-        for _ in range(a.reuse):
+        mine = None
+        if a.soi > 0:                                                # SES essais : scènes (ouvriers) -> il remplit son bras (ici) -> il joue (ouvriers) -> le film rejoint l'entraînement
+            while len(s1) < 2: s1.append((sseed, [pool2.apply_async(_soi_scene, ((sseed + c, min(CH, a.soi_n - c), wkw, T),)) for c in range(0, a.soi_n, CH)])); sseed += a.soi_n
+            if len(s2) < 2 and all(r_.ready() for r_ in s1[0][1]):
+                eb, rs = s1.pop(0); sc = [r_.get() for r_ in rs]; sc = {k_: np.concatenate([x[k_] for x in sc]) for k_ in sc[0]}; pl = soi_plan(sc); S_ = bruit(it)
+                s2.append([pool2.apply_async(_soi_joue, ((eb + c, wkw, T, pl[c:c + CH], S_, sc["PF"][c:c + CH]),)) for c in range(0, a.soi_n, CH)])
+            if s2 and st_soi < p_soi(it) * (st_tot + 1) and all(r_.ready() for r_ in s2[0]):
+                rs = [r_.get() for r_ in s2.pop(0)]; mine = {k_: np.concatenate([x[0][k_] for x in rs]) for k_ in rs[0][0]}; SS.append(np.concatenate([x[1] for x in rs]))
+        w = mine if mine is not None else jobs.pop(0).get(); b = {k_: torch.from_numpy(x) for k_, x in w.items()}; n_ = len(b["X"]); senti = b["TOUCH"].abs().sum(-1) > 0
+        for _ in range(a.soi_reuse if mine is not None else a.reuse):
             perm = torch.randperm(n_)
             for i in range(0, n_ - a.bs + 1, a.bs):
                 ix = perm[i:i + a.bs]; kind, t0, e, nh = draw()
@@ -169,7 +241,14 @@ def main():
                     with ac(): pr = pred(ctx, ti, torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1), ci)
                 else: pr, ti, ti0 = fill(tok, tokn, cmd, t0, e, nh)
                 er = (pr.float() - _gather(z, ti)).abs().mean(-1); mt = torch.from_numpy(md[ti0]).to(dev); per = {k_: er[:, mt == k_].mean() for k_ in range(4) if bool((mt == k_).any())}; SW = [1.0] + [float(x) for x in a.sens_w.split(",")]; loss = sum(per.values()) / len(per) if kind == "suite" else sum(SW[k_] * x for k_, x in per.items()) / sum(SW[k_] for k_ in per)
-                opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(pred.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step(); it += 1
+                opt.zero_grad(); scaler.scale(loss).backward(); scaler.unscale_(opt); torch.nn.utils.clip_grad_norm_(pred.parameters(), 1.0); scaler.step(opt); scaler.update(); sch.step(); it += 1; st_tot += 1; st_soi += mine is not None
+                if a.soi > 0 and it % 2000 == 0:                     # relevé de SES essais (instruments ; le tremblement est compris dans ses gestes)
+                    if SS:
+                        q = np.concatenate(SS); SS = []; mb, m0 = q[:, 1] > 1, q[:, 1] < 0.5
+                        log(f"   SES ESSAIS au pas {it} : part des pas depuis le début {st_soi / max(st_tot, 1):.0%} (visée {p_soi(it):.0%}) | tremblement {bruit(it) * H:.2f} px par geste | {len(q)} essais : touche l'objet {q[:, 3].mean():.0%}, le déplace de plus de 1 px {np.mean(q[:, 0] > 1):.0%}"
+                            + (f" | fin vécue à plus de 1 px ({int(mb.sum())} essais, à {q[mb, 1].mean():.1f} px) : objet rapproché de {(q[mb, 1] - q[mb, 2]).mean():+.1f} px, finit à moins de 2 px {np.mean(q[mb, 2] < 2):.0%}" if mb.sum() >= 5 else "")
+                            + (f" | rien à faire ({int(m0.sum())} essais) : déplacé à tort de plus de 1 px {np.mean(q[m0, 0] > 1):.0%}" if m0.sum() >= 5 else ""))
+                    else: log(f"   SES ESSAIS au pas {it} : aucun lot à lui depuis le dernier relevé (part des pas depuis le début {st_soi / max(st_tot, 1):.0%}, visée {p_soi(it):.0%}) -> ouvriers trop lents, augmenter --soi_workers")
                 R.setdefault(kind, []).append([float(per[k_].detach()) if k_ in per else float("nan") for k_ in range(4)])
                 if it % 500 == 0:
                     log(f"   pas {it}/{a.steps} | " + " | ".join(f"{k_} : images {np.nanmean(np.array(x)[:, 0]) if np.isfinite(np.array(x)[:, 0]).any() else float('nan'):.3f} ouïe {np.nanmean(np.array(x)[:, 1]):.3f} toucher {np.nanmean(np.array(x)[:, 2]):.3f} bras {np.nanmean(np.array(x)[:, 3]):.3f}" for k_, x in sorted(R.items())) + f" | {time.time() - t_:.0f}s"); R = {}
@@ -177,7 +256,7 @@ def main():
                 if it % a.every == 0 or it == a.steps: evalue(it); torch.save({"pred": pred.state_dict(), "it": it, "share": a.share}, a.out.replace(".pt", f"_{it}.pt"))   # une copie par relevé (avant : une seule, écrasée)
                 if it >= a.steps: break
             if it >= a.steps: break
-    pool.terminate(); log(f"fini : {a.out} | total {time.time() - t_:.0f}s")
+    pool.terminate(); pool2 and pool2.terminate(); log(f"fini : {a.out} | total {time.time() - t_:.0f}s")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 # L'entraînement écrit en local (/content/runs/NOM) ; une boucle recopie tout sur Drive toutes les 2 minutes (un disque Drive qui hoquette ne tue pas le run).
 # Relancer la même commande après une coupure : l'état complet est repris de Drive (--resume 1).
 set -u
-NOM=${NOM:?}; STEPS=${STEPS:-300000}; EYE=${EYE:?}; ARGS="$1"; EVERY=${EVERY:-5000}
+NOM=${NOM:?}; STEPS=${STEPS:-300000}; EYE=${EYE:?}; ARGS="$1"; EVERY=${EVERY:-5000}; BUL=${BUL:-25000}   # BUL : bulletin des gestes (av_bulletin.py) sur une copie tous les BUL pas ; 0 = jamais
 REPO=$(cd "$(dirname "$0")" && pwd); L=/content/runs/$NOM; D=/content/drive/MyDrive/jepa_runs/$NOM; mkdir -p "$L" "$D"
 [ -f "$L/${NOM}_etat.pt" ] || cp -n "$D"/* "$L"/ 2>/dev/null          # VM neuve : on reprend ce que Drive a gardé
 cd "$REPO"
@@ -16,6 +16,7 @@ sync_drive() { cp -u "$L"/* "$D"/ 2>/dev/null; }
       n=$(basename "$f" .pt); n=${n##*_}; j="$L/jeu_derriere_$n.log"
       [ -f "$j" ] && continue
       python -u av_trou_play.py --ckpt "$EYE" --pred "$f" --var B --easy derriere --n_ep 40 --steps 120 --mur 0.3 --n_exec 4 --meme 1 --viz_ep 6 --viz "$L/jeu_derriere_$n.png" 2>&1 | grep --line-buffered -v Warn > "$j.tmp"; mv "$j.tmp" "$j"
+      if [ "$BUL" -gt 0 ] && [ $((10#$n % BUL)) -eq 0 ]; then k="$L/bulletin_$n.log"; python -u av_bulletin.py --ckpt "$EYE" --pred "$f" --n_ep 100 2>&1 | grep --line-buffered -v Warn > "$k.tmp"; mv "$k.tmp" "$k"; fi
     done
     sleep 60
   done
