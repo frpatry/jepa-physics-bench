@@ -21,7 +21,7 @@ from av_trou_train import wrap
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--n_ep", type=int, default=100)
-    p.add_argument("--steps", type=int, default=40); p.add_argument("--n_exec", type=int, default=4); p.add_argument("--viz", default=""); p.add_argument("--viz_ep", type=int, default=6)
+    p.add_argument("--steps", type=int, default=40); p.add_argument("--n_exec", type=int, default=4); p.add_argument("--seul", type=int, default=0, help="1 : CONTRÔLE, l'objet B est retiré (même code, un seul objet) -> doit redonner le jeu à un objet"); p.add_argument("--viz", default=""); p.add_argument("--viz_ep", type=int, default=6)
     p.add_argument("--dev", default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]; E = T - 1
@@ -53,17 +53,21 @@ def main():
         return A, B
 
     def image(A, B, Pa, Pb, hand=None):                               # les deux objets (et sa main si donnée)
-        img = A.frame(Pa, A.Hp, ang=A.ang, hand=False); al = shape_alpha(B.kind, B.sz, B.ang, Pb[0], Pb[1], B.xx, B.yy, H)[..., None]; img = img * (1 - al) + B.col * al
+        img = A.frame(Pa, A.Hp, ang=A.ang, hand=False)
+        if not a.seul: al = shape_alpha(B.kind, B.sz, B.ang, Pb[0], Pb[1], B.xx, B.yy, H)[..., None]; img = img * (1 - al) + B.col * al
         if hand is not None: hx = np.clip((A.Rh * 0.85 - np.maximum(abs(A.xx - hand[0]), abs(A.yy - hand[1]))) * H + 0.5, 0, 1)[..., None]; img = img * (1 - hx) + hx
         return img
 
     def step2(A, B, g):                                               # la même main dans les deux mondes
-        A.step(g, render=False); B.step(A.Hp - B.Hp, render=False); A.Hp = B.Hp.copy()
+        A.step(g, render=False)
+        if a.seul: B.t = A.t; B.PROP[B.t] = A.PROP[A.t]; return
+        B.step(A.Hp - B.Hp, render=False); A.Hp = B.Hp.copy()
 
     def fill(A, B, gimg):
-        bA, bB = A.batch(A.t), B.batch(B.t); b = dict(bA); X = bA["X"].clone(); X[0, 0] = torch.from_numpy((image(A, B, A.P, B.P) * 255).round().astype(np.uint8)); X[0, E] = torch.from_numpy((gimg * 255).round().astype(np.uint8)); b["X"] = X
+        bA = A.batch(A.t); bB = bA if a.seul else B.batch(B.t); b = dict(bA); X = bA["X"].clone(); X[0, 0] = torch.from_numpy((image(A, B, A.P, B.P) * 255).round().astype(np.uint8)); X[0, E] = torch.from_numpy((gimg * 255).round().astype(np.uint8)); b["X"] = X
         tc = bA["TOUCH"].clone(); tc[..., 0::2] = bA["TOUCH"][..., 0::2] + bB["TOUCH"][..., 0::2]; tc[..., 1::2] = torch.maximum(bA["TOUCH"][..., 1::2], bB["TOUCH"][..., 1::2]); b["TOUCH"] = tc
         b["PROP"] = bB["PROP"]; b["A"] = torch.maximum(bA["A"], bB["A"])
+        if a.seul: b = dict(bA); b["X"] = X
         tok, cmd = to_tok0(b, st, v, P_, dev); cm = (fr <= 0) | ((md == 0) & (fr == E)); ci = torch.from_numpy(np.where(cm)[0]).to(dev)[None]; ti = torch.from_numpy(arm[1:E + 1]).to(dev)[None]
         c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, 1:, :2] = 0; c3[:, 1:, 2] = 1
         with torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"): pr = pred(baby.context(_gather(tok, ci), ci), ti, c3, ci)
@@ -85,11 +89,11 @@ def main():
                 else:
                     if plan is None or k >= a.n_exec: plan, k = fill(A, B, gimg), 0
                     g = np.clip(plan[k] - B.PROP[B.t, :2], -VMAX, VMAX).astype(np.float32); k += 1
-                step2(A, B, g); ta, tb = np.abs(A.TOUCH[A.t]).sum() > 0, np.abs(B.TOUCH[B.t]).sum() > 0
+                step2(A, B, g); ta, tb = np.abs(A.TOUCH[A.t]).sum() > 0, (not a.seul) and np.abs(B.TOUCH[B.t]).sum() > 0
                 if ta and fa < 0: fa = j
                 if tb and fb < 0: fb = j
                 if ta: la = j
-                over |= float(np.linalg.norm(A.P - B.P)) < A.rc + B.rc
+                over |= (not a.seul) and float(np.linalg.norm(A.P - B.P)) < A.rc + B.rc
                 if c == "LES DEUX à déplacer" and len(VZ) < a.viz_ep and (j + 1) % 8 == 0: fr_.append(image(A, B, A.P, B.P, A.Hp))
             if c == "LES DEUX à déplacer":
                 chev += over
