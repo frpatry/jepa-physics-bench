@@ -114,14 +114,16 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
                     if c_["J"] > 0: J = float(c_["J"]); V[k], om[k] = np.asarray(c_["V"], np.float64), c_["om"]; ev.append((t - 0.5, k, J, float((P[k, 0] + D1[j, 0]) / 2)))
                     TSRC[i, t] = max(TSRC[i, t], 1 if vh_n >= -vo_n else 2); PART[i, t, k] = DPART[j] + 1
                     w_ = m[k] / (1 + m[k]); Pn = np.clip(P[k] + nv * ov * (1 - w_), rc[k], 1 - rc[k]); moved = float((Pn - P[k]) @ nv); P[k] = Pn
-                    dq_corr += np.linalg.lstsq(jac(qn, j), -nv * max(ov - moved, 0.0), rcond=None)[0]   # le reste de l'enfoncement repousse le bras (objet lourd, ou coincé contre le bord)
+                    Jm = jac(qn, j); dq_corr += Jm.T @ np.linalg.solve(Jm @ Jm.T + 1e-3 * np.eye(2), -nv * max(ov - moved, 0.0))   # le reste de l'enfoncement repousse le bras (objet lourd, ou coincé contre le bord) ; moindres carrés amortis : pas de coup de fouet près du coude
                     u1, u12, _, _ = geom(qn)
                     if DPART[j] == 2:
                         a_, b_ = float(nv @ u12), float(-nv[0] * u12[1] + nv[1] * u12[0]); z = (0 if a_ > 0 else 1) if abs(a_) >= abs(b_) else (2 if b_ > 0 else 3)
                     elif DPART[j] == 1: z = 4 if (-nv[0] * u12[1] + nv[1] * u12[0]) > 0 else 5
                     else: z = 6 if (-nv[0] * u1[1] + nv[1] * u1[0]) > 0 else 7
                     TOUCH[i, t, 2 * z] += J; TOUCH[i, t, 2 * z + 1] = max(TOUCH[i, t, 2 * z + 1], w_)
-                q = clipq(qn + np.clip(dq_corr, -0.3, 0.3)); dq_real = q - q0
+                vh_ = jac(qn, len(DR) - 1) @ dq_corr; nv_ = float(np.linalg.norm(vh_))
+                if nv_ > vmax: dq_corr = dq_corr * vmax / nv_        # le recul ne déplace pas la main plus vite qu'un geste
+                q = clipq(qn + dq_corr); dq_real = q - q0
                 for k in range(N):                                   # objet <-> objet
                     for j in range(k + 1, N):
                         dv = P[k] - P[j]; dist = float(np.linalg.norm(dv))
