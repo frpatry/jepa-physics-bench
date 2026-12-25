@@ -104,6 +104,11 @@ def main():
     for nm in POL:
         log(f"   {nm:>42s} : objet rapproché du but de {m(nm, 'fin'):+.1f} px à la fin ({m(nm, 'fin') / m(nm, 'd0'):+.0%} du chemin ; au mieux {m(nm, 'best'):+.1f} px) | épisodes où il se rapproche : {np.mean([r['fin'] > 1 for r in RES[nm]]):.0%}"
             f" | touche l'objet dans {m(nm, 'any'):.0%} des épisodes ({m(nm, 'touch'):.0%} des gestes) | objet déplacé de {m(nm, 'path'):.1f} px | poussées qui rapprochent : {m(nm, 'good'):.0%}")
+    log("\n=== COMMENT FINIT CHAQUE ÉPISODE ? (arrivé = objet à moins de 2 px du but)")
+    for nm in POL:
+        R_ = RES[nm]; fin_ = np.array([r["d0"] - r["fin"] for r in R_]); min_ = np.array([r["d0"] - r["best"] for r in R_]); pa_ = np.array([r["path"] for r in R_])
+        log(f"   {nm:>42s} : ARRIVE ET RESTE {np.mean(fin_ < 2):.0%} | arrive puis REPOUSSE plus loin {np.mean((min_ < 2) & (fin_ >= 2)):.0%} | NE POUSSE PAS (objet déplacé de moins de 1 px) {np.mean(pa_ < 1):.0%}"
+            f" | pousse sans arriver {np.mean((min_ >= 2) & (pa_ >= 1)):.0%} | à la fin plus loin qu'au départ {np.mean(fin_ > np.array([r['d0'] for r in R_]) + 1):.0%} | distance finale médiane {np.median(fin_):.1f} px")
     if a.steps >= 100:                                                 # question user (14 déc.) : s'arrête-t-il ? reste-t-il immobile vers la fin, comme s'il savait que la fin approche ?
         nb = 10 if a.steps >= 400 else 5; log(f"\n=== AU FIL DU TEMPS ({nb} tranches de l'épisode ; moyenne des {a.n_ep} épisodes) : la main bouge de … px par geste | épisodes où la main est IMMOBILE (< 0,3 px par geste dans la tranche) | gestes au contact | objet déplacé dans la tranche | distance au but" + (" | couverture" if a.task == "pusht" else ""))
         for nm in POL:
