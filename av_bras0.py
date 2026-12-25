@@ -31,13 +31,16 @@ NT = 16                                                # toucher : 8 zones × (c
 
 
 def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), reach=(0.7, 0.9), hand=(0.07, 0.07), echo=0.5, damp=0.5, calm=0.3, lent=0.25,
-             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0):
-    rng = np.random.default_rng(seed); K = max(3, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
+             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False):
+    """mobile : un MOBILE hors de portée relié au geste RÉEL de la main par un ruban invisible (comme l'étape 0c d'av_world0 : relié / autonome / coupé en route).
+    within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou)."""
+    rng = np.random.default_rng(seed); K = max(6, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
     X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32); TOUCH = np.zeros((n, T, NT), np.float32); PROP = np.zeros((n, T, 4), np.float32)
     CMD = np.zeros((n, T, 2), np.float32); HAND = np.zeros((n, T, 2), np.float32); ELBOW = np.zeros((n, T, 2), np.float32); Q = np.zeros((n, T, 2), np.float32); RH = np.zeros(n, np.float32)
     POS = np.full((n, T, K, 2), np.nan, np.float32); ANG = np.full((n, T, K), np.nan, np.float32); SHAPE = -np.ones((n, K), np.int64); NOBJ = np.zeros(n, np.int64)
     IMP = np.zeros((n, T), bool); TSRC = np.zeros((n, T), np.int8); PART = np.zeros((n, T, K), np.int8); INVIEW = np.zeros((n, T), bool); LEN = np.zeros((n, 2), np.float32)
-    SIDE = np.zeros(n, np.float32); BUTEE = np.zeros((n, T), bool)
+    SIDE = np.zeros(n, np.float32); BUTEE = np.zeros((n, T), bool); MOB = np.full((n, T, 2), np.nan, np.float32); LINK = np.zeros((n, T), bool); MTYPE = -np.ones(n, np.int64)
+    XNH = np.zeros((n, T, H, H, 3), np.float32) if nohand else None
     win = np.hanning(SPF // a_sub).astype(np.float32); W = band_matrix(SPF // a_sub); tt_all = np.arange(T * SPF) / SR; S = SHOULDER.astype(np.float64)
     for i in range(n):
         Rh = float(rng.uniform(*hand)); RH[i] = Rh; hw = 0.5 * 0.85 * Rh; Lr = float(rng.uniform(*reach)); L1 = Lr * float(rng.uniform(0.47, 0.53)); L2 = Lr - L1; LEN[i] = (L1, L2)
@@ -64,7 +67,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
         for k in range(N):
             for _ in range(200):
                 P[k] = rng.uniform(rc[k], 1 - rc[k], 2)
-                if all(np.linalg.norm(P[k] - P[j]) > rc[k] + rc[j] + 0.03 for j in range(k)): break
+                if all(np.linalg.norm(P[k] - P[j]) > rc[k] + rc[j] + 0.03 for j in range(k)) and (not within or np.linalg.norm(P[k] - S) < Lr - rc[k] - 0.03): break
         V = np.zeros((N, 2), np.float64); ang = rng.uniform(0, 2 * math.pi, N); om = np.zeros(N)
         fric = (0.008 if rng.random() < calm else float(rng.choice([0.0015, 0.004]))) if N else 0.0
         q = None
@@ -77,6 +80,11 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
             D0 = discs(qc)
             if N == 0 or all(np.all(np.linalg.norm(D0 - P[k], axis=1) > 1.15 * s[k] + DRAD + 0.01) for k in range(N)): q = qc; break
         if q is None: q = np.array([-math.pi / 2 - side * 0.6, side * 1.2])
+        if mobile:
+            mt = int(rng.choice(3, p=[0.55, 0.25, 0.20])); tcut = int(rng.integers(5, T - 4)); mt = mt if force_mtype is None else force_mtype
+            tcut = (tcut if force_tcut is None else force_tcut) if mt == 2 else T; MTYPE[i] = mt; M0 = np.array([rng.uniform(0.25, 0.75), rng.uniform(0.15, 0.3)], np.float32)
+            off = np.zeros(2, np.float32); mv = np.zeros(2, np.float32); mkind = int(rng.integers(0, 3)); mcol = PAL[rng.integers(len(PAL))]; mf0 = rng.uniform(850, 1150)
+        vact = np.zeros((T, 2), np.float32); mspd = np.zeros(T, np.float32)
         ev = []; left = 0; om_cmd = np.zeros(2); phi = 0.0; spd = 0.0; tr = 0.0; stuck = 0; hv = np.zeros(T); dq_real = np.zeros(2)
         for t in range(T):
             if t > 0:
@@ -134,10 +142,19 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
                 if fric > 0: v_ = np.linalg.norm(V, axis=1, keepdims=True); V *= np.clip(1 - fric / (v_ + 1e-9), 0, 1); om *= 0.97 if fric < 0.003 else 0.9
                 if damp > 0: V *= 1 - damp; om *= 1 - damp
             u1, u12, e, h = geom(q)
-            if t > 0: hv[t] = float(np.linalg.norm(h - HAND[i, t - 1]))
+            if t > 0:
+                vact[t] = h - HAND[i, t - 1]; hv[t] = float(np.linalg.norm(vact[t]))
+                if mobile:                                           # le ruban : le mobile suit le geste RÉEL de la main (avec retard si test)
+                    LINK[i, t] = mt == 0 or (mt == 2 and t < tcut)
+                    if mt == 1: drive = rng.normal(0, 0.05, 2) if rng.random() < 0.4 else np.zeros(2)
+                    elif LINK[i, t]: drive = 1.0 * vact[t - mobile_delay] if t - mobile_delay >= 1 else np.zeros(2)
+                    else: drive = np.zeros(2)
+                    mv = 0.75 * mv - 0.12 * off + drive; off = np.clip(off + mv, -0.15, 0.15); mspd[t] = float(np.linalg.norm(mv))
             PROP[i, t] = np.array([(q[0] + math.pi) / math.pi, q[1] / math.pi, dq_real[0], dq_real[1]]) + np.concatenate([rng.normal(0, 0.005, 2), rng.normal(0, 0.003, 2)])
             img = np.zeros((H, H, 3), np.float32)
             for k in range(N): al = shape_alpha(kind[k], s[k], ang[k], P[k, 0], P[k, 1], xx, yy, H)[..., None]; img = img * (1 - al) + cols[k] * al
+            if mobile: MOB[i, t] = M0 + off; al = shape_alpha(mkind, mob_size, 3.0 * off[0], *MOB[i, t], xx, yy, H)[..., None]; img = img * (1 - al) + mcol * al
+            if nohand: XNH[i, t] = img
             for p0, p1 in ((S, e), (e, h)):                          # le bras, par-dessus les objets
                 v = p1 - p0; s_ = np.clip(((xx - p0[0]) * v[0] + (yy - p0[1]) * v[1]) / float(v @ v), 0, 1); dist = np.hypot(xx - (p0[0] + s_ * v[0]), yy - (p0[1] + s_ * v[1]))
                 al = np.clip((hw - dist) * H + 0.5, 0, 1)[..., None].astype(np.float32); img = img * (1 - al) + PEAU * al
@@ -146,9 +163,25 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
             HAND[i, t] = h; ELBOW[i, t] = e; Q[i, t] = q; INVIEW[i, t] = bool(np.all((h > 0) & (h < 1))); POS[i, t, :N] = P; ANG[i, t, :N] = ang
         extra = cont_sound(2 * hum * hv / 0.08, np.clip(HAND[i, :, 0], 0, 1), T, rng, "froisse")
         if N > 0 and hum > 0: extra = extra + fric_sound(POS[i, :, :N], mat, m, T, hum)
+        if mobile: extra = extra + cont_sound(2 * hum * mspd / 0.03, MOB[i, :, 0], T, rng, "tinte", mf0)
         A[i] = render_audio(ev, mat, m, T, a_sub, rng, W, win, tt_all, 1, IMP[i], extra)
     return dict(X=X, A=A, TOUCH=TOUCH, PROP=PROP, CMD=CMD, HAND=HAND, ELBOW=ELBOW, Q=Q, RH=RH, INVIEW=INVIEW, POS=POS, ANG=ANG, SHAPE=SHAPE, NOBJ=NOBJ, IMP=IMP, TSRC=TSRC,
-                PART=PART, LEN=LEN, SIDE=SIDE, BUTEE=BUTEE)
+                PART=PART, LEN=LEN, SIDE=SIDE, BUTEE=BUTEE, MOB=MOB, LINK=LINK, MTYPE=MTYPE, **({"XNH": XNH} if nohand else {}))
+
+
+# ÉTAPES (même parcours que av_world0 : le corps avant les objets) — main et bras GRANDS au début (proches des yeux), puis qui rapetissent
+STAGES_B = {"0a": dict(hand=(0.16, 0.20), reach=(0.8, 1.0), nobj=(0, 0)),                      # MON BRAS : rien d'autre, il gigote
+            "0b": dict(hand=(0.12, 0.18), reach=(0.8, 1.0), nobj=(0, 0)),                      # il entre et sort du champ (on le sent encore)
+            "0c": dict(hand=(0.10, 0.13), reach=(0.62, 0.68), nobj=(0, 0), mobile=True),       # CONTINGENCE : un mobile hors de portée relié au geste
+            "0d": dict(hand=(0.08, 0.11), reach=(0.95, 1.0), nobj=(1, 2), within=True),        # JE TOUCHE : 1–2 objets à portée, au repos
+            "0e": dict(hand=(0.07, 0.07), reach=(0.7, 0.9), nobj=(4, 5))}                      # JE JOUE : jeu libre, 4–5 objets (décision user)
+PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum")
+
+
+def gen_bras_stage(n, stage="0e", T=16, H=32, seed=0, **kw):
+    """même appel que gen_world0(n, étape, T, H, seed, **réglages) : les réglages qui ne concernent que l'ancien monde (visée d'objets, parent, hors champ...) sont ignorés."""
+    cf = dict(STAGES_B[stage]); cf.update({k: x for k, x in kw.items() if k in PASS and (k != "mob_size" or stage == "0c") and (k not in ("force_mtype", "force_tcut", "mobile_delay") or stage == "0c")})
+    return gen_bras(n, T, H, seed=seed, **cf)
 
 
 if __name__ == "__main__":
