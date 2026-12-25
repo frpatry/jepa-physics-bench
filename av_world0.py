@@ -72,7 +72,7 @@ def fric_sound(pos, mat, m, T, level):
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, mobile_delay=0, smin=0.02, smax=0.08,
                force_mtype=None, force_tcut=None, p_obj=0.45, mob_size=0.10, calm=0.0, p_out=0.0, table=0.4, p_auto=None, kick=0.0, p_parent=0.0, blocks=0.0,
-               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0, repos=0.0):
+               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0, repos=0.0, libre=0.0):
     """-> sens : X (n,T,H,H,3), A (n,T,a_sub*2,NB), TOUCH (n,T,8), PROP (n,T,4) ; volonté : CMD (n,T,2) ;
     examens : HAND (n,T,2), RH (n,), INVIEW (n,T), POS (n,T,3,2) [NaN absent], ANG, SHAPE, NOBJ, IMP, TSRC (n,T) [0 rien,
     1 toucher ACTIF, 2 PASSIF], MOB (n,T,2), LINK (n,T) [mobile relié au geste], MTYPE (n,) [0 relié, 1 autonome,
@@ -121,6 +121,11 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     ne sent plus rien ; (3) vitesses de 0.2 à 3.2 px par image, autant de gestes lents que de rapides, tremblement proportionnel à la vitesse ; (4) une fois sur deux sa
     main démarre CONTRE un objet. v2 (accord user) : avec blind=False, 4 gestes sur 10 sont des TRAITS lents et longs VERS un objet qu'il voit ; les MÊMES traits à vide
     1 fois sur 4 (sinon « geste lent et long » voudrait dire « l'objet avance »). push = 0 : monde inchangé (mêmes tirages).
+    libre (0..1) : JEU LIBRE (25 déc. 2026, idée user : « les gestes devraient être complètement libres, variés en vitesse, en longueur, en angle ; plus d'objets
+    pour provoquer les contacts ») — part des films où AUCUN geste ne dépend d'un objet ni de ce qu'il sent : direction tirée au hasard, vitesse de 0.2 à 3.2 px par
+    image (autant de lents que de rapides), longueur de 2 à 16 images (autant de courts que de longs), parfois un virage, 1 fois sur 10 une pause ; sa main ne démarre
+    pas contre un objet ; pas de poussée déclenchée par un contact, pas de réaction circulaire, pas de pause pour regarder. Avec nobj=(4, 5) les contacts viennent du
+    nombre d'objets. libre = 0 : monde inchangé (mêmes tirages).
     vary (0..1) : JEU PLUS VARIÉ (29 nov. 2026, av_couv_diag : au contact sa main va à 0.75 px par pas et pousse 7 pas, le planificateur essaie 2.4 px par pas
     pendant 3 pas) — cette part de ses gestes sont des SEGMENTS façon planificateur (direction constante 4 pas, vitesse |N(0, 0.06)| par axe, une fois sur deux vers
     un objet qu'il voit, sans réaction au contact), et cette part de ses poussées nées d'un contact sont COURTES (2–5 pas) et jusqu'à la vitesse maximale.
@@ -131,7 +136,7 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
     chain (0..1) : JEU ENCHAÎNÉ (14 déc. 2026, accord user ; Push-T : il pose le T à la bonne place mais ne le TOURNE pas, une poussée ne suffit pas) — cette part de ses films COMMENCE contre un objet par une
     poussée courte (3 à 6 images), et après chaque poussée de ce jeu il continue AVEC LE MÊME OBJET (cette part des fois) : il S'ÉLOIGNE (2 à 4 images, une fois sur deux), REVIENT par un côté quelconque (le même
     ou un autre, en faisant le tour) et REPOUSSE. Une poussée sur deux vise le BOUT de l'objet (à côté du centre) : l'objet tourne. 4 retours sur 10 FRÔLENT l'objet (le tour passe trop près : la main accroche ce qui dépasse, l'objet tourne presque sur place). Aucun but, aucune étiquette. chain = 0 : monde inchangé (mêmes tirages)."""
-    cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3
+    cf = STAGES[stage]; rng = np.random.default_rng(seed); K = 3 if nobj is None else max(3, int(nobj[1]))   # plus de 3 objets seulement si on le demande (nobj)
     if cf["nobj"][1] == 0 and nobj is None: push = 0.0             # étapes sans objet (bras, mains, mobile) : babillage inchangé
     yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
     X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32)
@@ -189,8 +194,8 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
             out = lo < 0 and rng.random() < 0.3                     # 0b : la main commence parfois HORS du champ
             Hp = place(rng.uniform(lo_c, hi_c, 2) if out else rng.uniform(max(lo_c, 0.05), min(hi_c, 0.95), 2))
             if N == 0 or np.all(np.linalg.norm(P - Hp, axis=1) > rc + Rh + 0.02): break
-        adj = None
-        if push > 0 and N > 0 and rng.random() < 0.5 * push:         # JEU DE POUSSÉE : sa main démarre CONTRE un objet (d'un côté quelconque)
+        adj = None; lib = libre > 0 and rng.random() < libre       # JEU LIBRE (25 déc. 2026, idée user) : ce film est fait de gestes COMPLÈTEMENT libres (voir libre dans la notice) ; libre = 0 : monde inchangé, mêmes tirages
+        if not lib and push > 0 and N > 0 and rng.random() < 0.5 * push:         # JEU DE POUSSÉE : sa main démarre CONTRE un objet (d'un côté quelconque)
             k_ = int(rng.integers(N)); a_ = rng.uniform(0, 2 * math.pi); Hp = place(P[k_] + (rc[k_] + Rh + 0.015) * np.array([math.cos(a_), math.sin(a_)], np.float32)); adj = k_
         if cf["mobile"]:                                             # MOBILE (hochet suspendu) hors de portée
             mt = int(rng.choice(3, p=[0.55, 0.25, 0.20])); tcut = int(rng.integers(5, T - 4))   # tirages FIXES (paires appariées)
@@ -237,6 +242,12 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                         r_ = Hp - P[ck_]; cphi = math.atan2(r_[1], r_[0]) + float(rng.uniform(-math.pi, math.pi)); cR = float(rc[ck_] + Rh + rng.uniform(0.02, 0.05))
                         mode, pseg, spd, left, cst = "contourne", False, float(rng.uniform(0.06, vmax)), 40, "c"
                         if rng.random() < 0.4: cR = float(rc[ck_] + Rh * rng.uniform(0.2, 0.7)); spd = float(rng.uniform(0.03, 0.07)); left = int(rng.integers(5, 11))   # il FRÔLE l'objet en tournant autour : sa main accroche ce qui dépasse, l'objet TOURNE presque sur place
+                elif left <= 0 and lib:                              # JEU LIBRE : direction, vitesse et longueur tirées au hasard, jamais d'après un objet ni d'après ce qu'il sent
+                    cst = ""; pseg = False; trig = False; cb = False
+                    if rng.random() < 0.1: mode, left = "immobile", int(rng.integers(2, 6))
+                    else:
+                        a_ = rng.uniform(0, 2 * math.pi); mode, dirv = "pousse", np.array([math.cos(a_), math.sin(a_)]); left = int(round(math.exp(rng.uniform(math.log(2), math.log(16)))))
+                        spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax)))); turn = float(rng.normal(0, 0.1)) if rng.random() < 0.4 else 0.0
                 elif left <= 0:                                      # BABILLAGE (modes de v5)
                     cst = ""; left = rng.integers(2, 7); u_ = rng.random(); spd = rng.uniform(0.015, vmax); mode = "tgt"; cb = False
                     if push > 0 and rng.random() < push: left = rng.integers(3, 11); spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax))))   # lent comme rapide, gestes plus longs
@@ -380,16 +391,16 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                         nocon = 0 if TSRC[i, t] > 0 else nocon + 1
                         if trig and nocon >= 4: left = 0              # (poussée née d'un contact) il ne sent plus rien : il arrête
                     elif pseg or mode == "contourne": pass           # (segment façon planificateur, tour d'un objet : il le finit, contact ou non)
-                    elif TSRC[i, t] == 1 and lastd is not None and rng.random() < 0.7 * push:   # (pendant un trait déjà en cours : rien, il continue)
+                    elif not lib and TSRC[i, t] == 1 and lastd is not None and rng.random() < 0.7 * push:   # (pendant un trait déjà en cours : rien, il continue)
                         fd = (felt - Hp) / (float(np.linalg.norm(felt - Hp)) + 1e-6) if felt is not None else lastd
                         dirv = fd if rng.random() < 0.6 else np.asarray(lastd, np.float64); mode, nocon, trig = "pousse", 0, True; left = int(rng.integers(8, 17))
                         spd = float(np.exp(rng.uniform(lv_lo, math.log(0.06)))); turn = float(rng.normal(0, 0.06)) if rng.random() < 0.4 else 0.0
                         if vary > 0 and rng.random() < vary: left = int(rng.integers(2, 6)); spd = float(np.exp(rng.uniform(math.log(0.03), math.log(vmax))))   # JEU VARIÉ : poussée courte et vive
-                if circ > 0 and TSRC[i, t] == 1 and not cb and lastd is not None and rng.random() < circ:   # RÉACTION CIRCULAIRE (il l'a SENTI)
+                if circ > 0 and not lib and TSRC[i, t] == 1 and not cb and lastd is not None and rng.random() < circ:   # RÉACTION CIRCULAIRE (il l'a SENTI)
                     cb, dirv, spd = True, lastd, max(spd, 0.03); CIRC[i, t] = 1
                     if rng.random() < 0.3 or felt is None: mode, left = "direction", int(rng.integers(2, 6))   # il CONTINUE : il pousse
                     else: mode, rb, tgt = "retouche", int(rng.integers(1, 3)), felt + lastd * 0.04; left = rb + int(rng.integers(3, 6))   # il recule et y RETOURNE
-                if calm > 0 and not blind and pause and TSRC[i, t] == 1 and mode != "immobile" and rng.random() < 0.8 * calm:
+                if calm > 0 and not lib and not blind and pause and TSRC[i, t] == 1 and mode != "immobile" and rng.random() < 0.8 * calm:
                     mode, left = "immobile", int(rng.integers(3, 7))         # PAUSE POUR REGARDER ce qui vient de se produire
                 if cf["mobile"]:                                     # le ruban : le mobile suit le geste RÉEL (avec retard si test)
                     LINK[i, t] = mt == 0 or (mt == 2 and t < tcut)
