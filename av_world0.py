@@ -72,7 +72,7 @@ def fric_sound(pos, mat, m, T, level):
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, mobile_delay=0, smin=0.02, smax=0.08,
                force_mtype=None, force_tcut=None, p_obj=0.45, mob_size=0.10, calm=0.0, p_out=0.0, table=0.4, p_auto=None, kick=0.0, p_parent=0.0, blocks=0.0,
-               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0, repos=0.0, libre=0.0):
+               blind=False, circ=0.0, pause=True, echo=0.0, damp=0.0, shape_phys=False, nohand=False, nobj=None, same_col=0.0, touch=0.0, masks=False, obj_scale=1.0, push=0.0, vary=0.0, contour=0.0, chain=0.0, repos=0.0, libre=0.0, lib_kw=None):
     """-> sens : X (n,T,H,H,3), A (n,T,a_sub*2,NB), TOUCH (n,T,8), PROP (n,T,4) ; volonté : CMD (n,T,2) ;
     examens : HAND (n,T,2), RH (n,), INVIEW (n,T), POS (n,T,3,2) [NaN absent], ANG, SHAPE, NOBJ, IMP, TSRC (n,T) [0 rien,
     1 toucher ACTIF, 2 PASSIF], MOB (n,T,2), LINK (n,T) [mobile relié au geste], MTYPE (n,) [0 relié, 1 autonome,
@@ -244,10 +244,11 @@ def gen_world0(n, stage="0a", T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, m
                         if rng.random() < 0.4: cR = float(rc[ck_] + Rh * rng.uniform(0.2, 0.7)); spd = float(rng.uniform(0.03, 0.07)); left = int(rng.integers(5, 11))   # il FRÔLE l'objet en tournant autour : sa main accroche ce qui dépasse, l'objet TOURNE presque sur place
                 elif left <= 0 and lib:                              # JEU LIBRE : direction, vitesse et longueur tirées au hasard, jamais d'après un objet ni d'après ce qu'il sent
                     cst = ""; pseg = False; trig = False; cb = False
-                    if rng.random() < 0.1: mode, left = "immobile", int(rng.integers(2, 6))
+                    lk_ = dict(len=(2, 16), v=(0.006, vmax), p_turn=0.4, turn=0.1, p_pause=0.1); lk_.update(lib_kw or {})   # lib_kw : réglages du jeu libre (longueur des gestes en images, vitesse, part et force des virages, part de pauses)
+                    if rng.random() < lk_["p_pause"]: mode, left = "immobile", int(rng.integers(2, 6))
                     else:
-                        a_ = rng.uniform(0, 2 * math.pi); mode, dirv = "pousse", np.array([math.cos(a_), math.sin(a_)]); left = int(round(math.exp(rng.uniform(math.log(2), math.log(16)))))
-                        spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax)))); turn = float(rng.normal(0, 0.1)) if rng.random() < 0.4 else 0.0
+                        a_ = rng.uniform(0, 2 * math.pi); mode, dirv = "pousse", np.array([math.cos(a_), math.sin(a_)]); left = int(round(math.exp(rng.uniform(math.log(lk_["len"][0]), math.log(lk_["len"][1])))))
+                        spd = float(np.exp(rng.uniform(math.log(lk_["v"][0]), math.log(lk_["v"][1])))); turn = float(rng.normal(0, lk_["turn"])) if rng.random() < lk_["p_turn"] else 0.0
                 elif left <= 0:                                      # BABILLAGE (modes de v5)
                     cst = ""; left = rng.integers(2, 7); u_ = rng.random(); spd = rng.uniform(0.015, vmax); mode = "tgt"; cb = False
                     if push > 0 and rng.random() < push: left = rng.integers(3, 11); spd = float(np.exp(rng.uniform(lv_lo, math.log(vmax))))   # lent comme rapide, gestes plus longs

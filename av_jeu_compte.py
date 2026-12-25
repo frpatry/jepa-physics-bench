@@ -22,11 +22,23 @@ def _g(job):
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=3000); p.add_argument("--workers", type=int, default=8); p.add_argument("--viz", default="")
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", default=""); p.add_argument("--jeux", default="base"); p.add_argument("--n", type=int, default=3000); p.add_argument("--workers", type=int, default=8); p.add_argument("--viz", default="")
     a = p.parse_args(); t_ = time.time(); log = lambda s_: print(s_, flush=True)
-    cfg = torch.load(a.ckpt, map_location="cpu", weights_only=False)["cfg"]; wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}
+    wkw = dict(p_obj=0.5, mob_size=0.16, p_parent=0.03, echo=0.5, damp=0.5, shape_phys=True, push=1.0, p_out=0.6, calm=0.3)   # monde de ses films (relevé dans la copie de l'œil le 25 déc.)
+    if a.ckpt: cfg = torch.load(a.ckpt, map_location="cpu", weights_only=False)["cfg"]; wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}
     wkw.update(vary=0.5, pause=True); log(f"monde de ses films : {wkw}")
     JEUX = {"actuel, 1–3 objets": {}, "actuel, 4–5 objets": dict(nobj=(4, 5)), "LIBRE, 1–3 objets": dict(libre=1.0), "LIBRE, 4–5 objets": dict(libre=1.0, nobj=(4, 5))}
+    if a.jeux == "libre":                                            # VARIANTES du jeu libre (remarque user : le résultat dépend de mes réglages ; plus de chemin, plus de changements)
+        L = lambda nobj=(4, 5), **k: dict(libre=1.0, nobj=nobj, lib_kw=k); px = 1 / H
+        JEUX = {"actuel, 1–3 objets (repère)": {}, "libre de base, 4–5 objets": L(),
+                "plus de CHANGEMENTS (gestes de 2 à 6 images)": L(len=(2, 6)),
+                "plus de CHEMIN (1 à 3,2 px par image, sans pause)": L(v=(1 * px, 0.1), p_pause=0.0),
+                "COURBES (tous les gestes tournent, plus fort)": L(p_turn=1.0, turn=0.25),
+                "chemin + changements (0,6–3,2 px, gestes de 2 à 8 images, sans pause)": L(v=(0.6 * px, 0.1), len=(2, 8), p_pause=0.0),
+                "chemin + changements + courbes": L(v=(0.6 * px, 0.1), len=(2, 8), p_pause=0.0, p_turn=0.8, turn=0.2),
+                "chemin + gestes LONGS (1–3,2 px, 6 à 16 images, courbes)": L(v=(1 * px, 0.1), len=(6, 16), p_pause=0.0, p_turn=0.8, turn=0.15),
+                "chemin + changements + courbes, 5–6 objets": L(nobj=(5, 6), v=(0.6 * px, 0.1), len=(2, 8), p_pause=0.0, p_turn=0.8, turn=0.2),
+                "chemin + changements + courbes, 3–4 objets": L(nobj=(3, 4), v=(0.6 * px, 0.1), len=(2, 8), p_pause=0.0, p_turn=0.8, turn=0.2)}
     pool = mp.get_context("fork").Pool(a.workers); VZ = {}
     for ji, (nm, ex) in enumerate(JEUX.items()):
         ws = pool.map(_g, [(900_000 + 1000 * ji + c, {**wkw, **ex}) for c in range(max(1, a.n // 250))]); VZ[nm] = ws[0].get("X")
