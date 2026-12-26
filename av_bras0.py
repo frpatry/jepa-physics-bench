@@ -31,8 +31,10 @@ NT = 16                                                # toucher : 8 zones × (c
 
 
 def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), reach=(0.7, 0.9), hand=(0.07, 0.07), echo=0.5, damp=0.5, calm=0.3, lent=0.25,
-             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False):
+             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False, sides=(0.5, 0.25, 0.25)):
     """mobile : un MOBILE hors de portée relié au geste RÉEL de la main par un ruban invisible (comme l'étape 0c d'av_world0 : relié / autonome / coupé en route).
+    sides : parts des films où le bras entre par le BAS, par la GAUCHE, par la DROITE de l'image (décision user du 25 déc. 2026). L'angle de l'épaule est mesuré
+    DANS L'IMAGE (bas : autour de −π/2, gauche : autour de 0, droite : autour de −π) : le sens du bras dit donc d'où vient le bras, même les yeux fermés.
     within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou)."""
     rng = np.random.default_rng(seed); K = max(6, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
     X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32); TOUCH = np.zeros((n, T, NT), np.float32); PROP = np.zeros((n, T, 4), np.float32)
@@ -41,8 +43,12 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
     IMP = np.zeros((n, T), bool); TSRC = np.zeros((n, T), np.int8); PART = np.zeros((n, T, K), np.int8); INVIEW = np.zeros((n, T), bool); LEN = np.zeros((n, 2), np.float32)
     SIDE = np.zeros(n, np.float32); BUTEE = np.zeros((n, T), bool); MOB = np.full((n, T, 2), np.nan, np.float32); LINK = np.zeros((n, T), bool); MTYPE = -np.ones(n, np.int64)
     XNH = np.zeros((n, T, H, H, 3), np.float32) if nohand else None
-    win = np.hanning(SPF // a_sub).astype(np.float32); W = band_matrix(SPF // a_sub); tt_all = np.arange(T * SPF) / SR; S = SHOULDER.astype(np.float64)
+    win = np.hanning(SPF // a_sub).astype(np.float32); W = band_matrix(SPF // a_sub); tt_all = np.arange(T * SPF) / SR; S0 = SHOULDER.astype(np.float64)
+    BASE = np.zeros(n, np.int8); SHO = np.zeros((n, 2), np.float32); ps = np.asarray(sides, float) / np.sum(sides)
     for i in range(n):
+        base = int(rng.choice(3, p=ps)); BASE[i] = base; d0 = S0 - 0.5                                     # 0 bas, 1 gauche, 2 droite : le corps tourne d'un quart de tour autour du centre de l'image
+        rot = (lambda v: np.array([v[0], v[1]])) if base == 0 else (lambda v: np.array([-v[1], v[0]])) if base == 1 else (lambda v: np.array([v[1], -v[0]]))
+        S = 0.5 + rot(d0); SHO[i] = S; qc0 = (-math.pi / 2, 0.0, -math.pi)[base]; q1lo, q1hi = qc0 + Q1_LIM[0] + math.pi / 2, qc0 + Q1_LIM[1] + math.pi / 2
         Rh = float(rng.uniform(*hand)); RH[i] = Rh; hw = 0.5 * 0.85 * Rh; Lr = float(rng.uniform(*reach)); L1 = Lr * float(rng.uniform(0.47, 0.53)); L2 = Lr - L1; LEN[i] = (L1, L2)
         side = float(rng.choice([-1.0, 1.0])); SIDE[i] = side; q2lo, q2hi = (Q2_LIM[0], Q2_LIM[1]) if side > 0 else (-Q2_LIM[1], -Q2_LIM[0])
         r1 = np.arange(hw, L1, 1.5 * hw); r2 = np.arange(0.0, max(L2 - Rh, 1e-3), 1.5 * hw)                 # files de disques : bras, avant-bras ; puis la main
@@ -59,7 +65,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
             if DPART[j] == 0: return np.stack([DR[j] * p1, np.zeros(2)], 1)
             return np.stack([L1 * p1 + DR[j] * p12, DR[j] * p12], 1)
 
-        clipq = lambda q: np.array([np.clip(q[0], *Q1_LIM), np.clip(q[1], q2lo, q2hi)])
+        clipq = lambda q: np.array([np.clip(q[0], q1lo, q1hi), np.clip(q[1], q2lo, q2hi)])
         N = int(rng.integers(nobj[0], nobj[1] + 1)); NOBJ[i] = N; kind = rng.integers(0, 4, N); SHAPE[i, :N] = kind
         s = obj_scale * np.where(kind == 3, rng.uniform(0.12, 0.16, N), rng.uniform(0.08, 0.14, N)); rc = np.where(kind == 3, 0.95, 0.9) * s
         cols = np.clip(PAL[rng.choice(len(PAL), N, replace=False)] * rng.uniform(0.7, 1.0, (N, 1)) + rng.normal(0, 0.08, (N, 3)), 0.1, 0.95).astype(np.float32)
@@ -75,14 +81,14 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
             ht = rng.uniform(0.08, 0.92, 2); dv = ht - S; d = float(np.linalg.norm(dv))
             if d > 0.98 * (L1 + L2) or d < abs(L1 - L2) + 0.02: continue
             q2 = side * math.acos(float(np.clip((d * d - L1 * L1 - L2 * L2) / (2 * L1 * L2), -1, 1))); q1 = math.atan2(dv[1], dv[0]) - math.atan2(L2 * math.sin(q2), L1 + L2 * math.cos(q2))
-            q1 = (q1 + math.pi) % (2 * math.pi) - math.pi; qc = np.array([q1, q2])
-            if not (Q1_LIM[0] <= q1 <= Q1_LIM[1] and q2lo <= q2 <= q2hi): continue
+            q1 = (q1 - qc0 + math.pi) % (2 * math.pi) - math.pi + qc0; qc = np.array([q1, q2])
+            if not (q1lo <= q1 <= q1hi and q2lo <= q2 <= q2hi): continue
             D0 = discs(qc)
             if N == 0 or all(np.all(np.linalg.norm(D0 - P[k], axis=1) > 1.15 * s[k] + DRAD + 0.01) for k in range(N)): q = qc; break
-        if q is None: q = np.array([-math.pi / 2 - side * 0.6, side * 1.2])
+        if q is None: q = np.array([qc0 - side * 0.6, side * 1.2])
         if mobile:
             mt = int(rng.choice(3, p=[0.55, 0.25, 0.20])); tcut = int(rng.integers(5, T - 4)); mt = mt if force_mtype is None else force_mtype
-            tcut = (tcut if force_tcut is None else force_tcut) if mt == 2 else T; MTYPE[i] = mt; M0 = np.array([rng.uniform(0.25, 0.75), rng.uniform(0.15, 0.3)], np.float32)
+            tcut = (tcut if force_tcut is None else force_tcut) if mt == 2 else T; MTYPE[i] = mt; M0 = (0.5 + rot(np.array([rng.uniform(0.25, 0.75), rng.uniform(0.15, 0.3)]) - 0.5)).astype(np.float32)
             off = np.zeros(2, np.float32); mv = np.zeros(2, np.float32); mkind = int(rng.integers(0, 3)); mcol = PAL[rng.integers(len(PAL))]; mf0 = rng.uniform(850, 1150)
         vact = np.zeros((T, 2), np.float32); mspd = np.zeros(T, np.float32)
         ev = []; left = 0; om_cmd = np.zeros(2); phi = 0.0; spd = 0.0; tr = 0.0; stuck = 0; hv = np.zeros(T); dq_real = np.zeros(2)
@@ -166,7 +172,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
         if mobile: extra = extra + cont_sound(2 * hum * mspd / 0.03, MOB[i, :, 0], T, rng, "tinte", mf0)
         A[i] = render_audio(ev, mat, m, T, a_sub, rng, W, win, tt_all, 1, IMP[i], extra)
     return dict(X=X, A=A, TOUCH=TOUCH, PROP=PROP, CMD=CMD, HAND=HAND, ELBOW=ELBOW, Q=Q, RH=RH, INVIEW=INVIEW, POS=POS, ANG=ANG, SHAPE=SHAPE, NOBJ=NOBJ, IMP=IMP, TSRC=TSRC,
-                PART=PART, LEN=LEN, SIDE=SIDE, BUTEE=BUTEE, MOB=MOB, LINK=LINK, MTYPE=MTYPE, **({"XNH": XNH} if nohand else {}))
+                PART=PART, LEN=LEN, SIDE=SIDE, BUTEE=BUTEE, BASE=BASE, SHO=SHO, MOB=MOB, LINK=LINK, MTYPE=MTYPE, **({"XNH": XNH} if nohand else {}))
 
 
 # ÉTAPES (même parcours que av_world0 : le corps avant les objets) — main et bras GRANDS au début (proches des yeux), puis qui rapetissent
@@ -175,7 +181,7 @@ STAGES_B = {"0a": dict(hand=(0.16, 0.20), reach=(0.8, 1.0), nobj=(0, 0)),       
             "0c": dict(hand=(0.10, 0.13), reach=(0.62, 0.68), nobj=(0, 0), mobile=True),       # CONTINGENCE : un mobile hors de portée relié au geste
             "0d": dict(hand=(0.08, 0.11), reach=(0.95, 1.0), nobj=(1, 2), within=True),        # JE TOUCHE : 1–2 objets à portée, au repos
             "0e": dict(hand=(0.07, 0.07), reach=(0.7, 0.9), nobj=(4, 5))}                      # JE JOUE : jeu libre, 4–5 objets (décision user)
-PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum")
+PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum", "sides")
 
 
 def gen_bras_stage(n, stage="0e", T=16, H=32, seed=0, **kw):

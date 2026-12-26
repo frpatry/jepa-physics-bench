@@ -14,7 +14,7 @@ from av_bras0 import gen_bras
 from av_world0 import SHOULDER
 
 H = 32; T = 16
-KEYS = ("HAND", "POS", "TSRC", "PART", "INVIEW", "BUTEE", "LEN", "NOBJ", "TOUCH")
+KEYS = ("HAND", "POS", "TSRC", "PART", "INVIEW", "BUTEE", "LEN", "NOBJ", "TOUCH", "SHO", "PROP")
 
 
 def _g(job):
@@ -24,7 +24,8 @@ def _g(job):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--n", type=int, default=3000); p.add_argument("--workers", type=int, default=8); p.add_argument("--viz", default="")
     a = p.parse_args(); t_ = time.time(); log = lambda s_: print(s_, flush=True)
-    JEUX = {"1–3 objets": dict(nobj=(1, 3)), "3–4 objets": dict(nobj=(3, 4)), "4–5 objets": dict(nobj=(4, 5)), "5–6 objets": dict(nobj=(5, 6)), "4–5 objets, sans gestes lents": dict(nobj=(4, 5), lent=0.0)}
+    JEUX = {"4–5 objets, bras par le BAS": dict(nobj=(4, 5), sides=(1, 0, 0)), "4–5 objets, bras par la GAUCHE": dict(nobj=(4, 5), sides=(0, 1, 0)), "4–5 objets, bras par la DROITE": dict(nobj=(4, 5), sides=(0, 0, 1)),
+            "4–5 objets, MÉLANGE (1/2 bas, 1/4 gauche, 1/4 droite)": dict(nobj=(4, 5)), "1–2 objets à portée (étape 0d), mélange": dict(nobj=(1, 2), within=True, reach=(0.95, 1.0), hand=(0.08, 0.11))}
     pool = mp.get_context("fork").Pool(a.workers); VZ = {}
     for ji, (nm, ex) in enumerate(JEUX.items()):
         ws = pool.map(_g, [(950_000 + 1000 * ji + c, ex) for c in range(max(1, a.n // 250))]); VZ[nm] = ws[0].get("X")
@@ -33,7 +34,7 @@ def main():
         pk = PART[ix, :, k]; cnt = np.stack([(pk == j).sum(1) for j in (1, 2, 3)], 1); qui = cnt.argmax(1); seul_main = (cnt[:, 2] > 0) & (cnt[:, 0] + cnt[:, 1] == 0)   # 0 bras, 1 avant-bras, 2 main
         mv = np.nan_to_num(dP[ix, k]); u0 = np.nan_to_num(POS[ix, 0, k] - HD[:, 0]); cos = (mv * u0).sum(-1) / (np.linalg.norm(mv, axis=-1) * np.linalg.norm(u0, axis=-1) + 1e-9)
         pl = b2 & seul_main & (cos < 0.5); anyp = [(PART == j).any((1, 2)) for j in (1, 2, 3)]; con = W["TSRC"] > 0; nc = con.sum(1)
-        far = np.linalg.norm(np.nan_to_num(POS[:, 0], nan=9.0) - SHOULDER, axis=-1) > W["LEN"].sum(1)[:, None] + 0.04; valid = np.arange(POS.shape[2])[None] < W["NOBJ"][:, None]
+        far = np.linalg.norm(np.nan_to_num(POS[:, 0], nan=9.0) - W['SHO'][:, None], axis=-1) > W["LEN"].sum(1)[:, None] + 0.04; valid = np.arange(POS.shape[2])[None] < W["NOBJ"][:, None]
         sp = np.linalg.norm(np.diff(HD, axis=1), axis=-1) * H
         log(f"\n=== {nm} ({n} films, {time.time() - t_:.0f}s)")
         log(f"   main dans le champ : {W['INVIEW'].mean():.0%} des images ; butée d'une articulation : {W['BUTEE'].mean():.0%} des images ; objets hors de portée au départ : {(far & valid).sum() / valid.sum():.0%}")
@@ -42,6 +43,7 @@ def main():
         log(f"   objet le plus déplacé (plus de 2 px), poussé surtout par : la MAIN {np.mean(qui[b2] == 2):.0%} (la main SEULE {seul_main[b2].mean():.0%}), l'AVANT-BRAS {np.mean(qui[b2] == 1):.0%}, le BRAS {np.mean(qui[b2] == 0):.0%}")
         log(f"   FILM DE PLACEMENT (poussé par la main seule, de plus de 2 px, d'un autre côté que celui d'où elle partait) : {pl.mean():.1%} de tous les films = {pl.sum() / max((b2 & seul_main).sum(), 1):.0%} des poussées de la main seule")
         log(f"   main : vitesse moyenne {sp.mean():.2f} px par image (moins de 0,5 px : {np.mean(sp < 0.5):.0%}, plus de 2 px : {np.mean(sp > 2):.0%}, maximum {sp.max():.1f}) ; chemin par film {sp.sum(1).mean():.1f} px")
+        log(f"   sens du bras : angle d'épaule (valeur donnée au réseau) de {(W['PROP'][..., 0].min() - 0.5) * 2:+.2f} à {(W['PROP'][..., 0].max() - 0.5) * 2:+.2f} ; main, position moyenne dans l'image x {HD[..., 0].mean():.2f} y {HD[..., 1].mean():.2f}")
         log(f"   toucher : choc moyen quand contact {W['TOUCH'][..., 0::2].sum(-1)[con].mean():.3f} ; part des contacts sentis par zone (main bout/arrière/gauche/droite, avant-bras g/d, bras g/d) : "
             + " ".join(f"{x:.0%}" for x in (W['TOUCH'][..., 1::2] > 0).sum((0, 1)) / max((W['TOUCH'][..., 1::2] > 0).sum(), 1)))
     if a.viz:
