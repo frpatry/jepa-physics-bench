@@ -93,3 +93,16 @@ Question de l'user. Script prêt, pas lancé : `av_bras_vu.py`. Aucun entraînem
 4. **Push-T** : joué avec le bras (proposé, cohérent) ou avec un rond pour rester comparable ?
 5. **Taille de l'image** : rester à 32 px, ou profiter du redémarrage pour passer à plus fin si la mesure du point 10 montre que le bras se voit mal ?
 6. **Un bras ou deux** : un seul pour commencer (proposé).
+
+
+## 12. Décisions prises (user, 25 déc. 2026)
+1. Coude d'un seul côté, comme un bras. 2. Sens du bras = les angles seulement (« comme un vrai bras »). 3. Portée comme aujourd'hui. 4. Push-T avec le bras. 5. Image 32 px. 6. Un seul bras.
+7. Jeu libre avec 4–5 objets ; le côté d'approche (6–8 % de placements par la main seule) est accepté tel quel.
+
+À voir plus tard (remarques de l'user) : que le bras puisse venir du côté droit ou du côté gauche (épaule placée à gauche ou à droite selon le film) ; profondeur et hauteur = une autre histoire.
+
+## 13. État (25 déc. soir)
+- Monde : `av_bras0.py` (`gen_bras`, étapes 0a–0e par `gen_bras_stage`, mobile de l'étape 0c compris). Branché dans `av_phase0.py` par `--bras 1` (toucher 16 valeurs, sens du bras et volonté en angles). Recette : `run_bras.sh`.
+- Essai court sur L4 : démarre sans erreur. Vitesse 0,61 pas par seconde → étape A (0a + 0b, 14 000 pas) ≈ 6 h 30 ≈ 18 unités Colab ; parcours complet (70 000 pas) ≈ 32 h ≈ 87 unités sur L4.
+- Arrêté au pas ~800 faute d'unités (1,44 restante) : rien de sauvegardé, à relancer quand les crédits sont là (`bash run_bras.sh` ; `--stop_at 14000` pour l'étape A seule).
+- Pas encore fait : l'imagination par objet avec le bras (elle suppose l'ancien toucher à 8 valeurs), les scripts aval (film à trou, jeu), la mesure de l'enfoncement du bras dans les objets.

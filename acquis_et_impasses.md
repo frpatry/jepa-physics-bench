@@ -137,6 +137,8 @@ Mesures à ne plus reproposer : proximité main / objet comme cause de la dériv
 - Colab se déconnecte « pour inactivité » : surveiller, garder les tests au premier plan.
 - Proposer comme neuve une idée déjà dans le journal : relire cette page d'abord.
 
+- **BRAS BRANCHÉ DANS L'ENTRAÎNEMENT (25 déc. soir, `--bras 1`, `run_bras.sh`, commit d9f2ad5).** Essai court L4 : démarre sans erreur, 0,61 pas/s → étape A (14 000 pas) ≈ 6 h 30 ≈ 18 unités ; 70 000 pas ≈ 32 h ≈ 87 unités. Arrêté au pas ~800 faute d'unités (1,44), rien de sauvegardé, aucun résultat à lire. À relancer avec des crédits.
+
 ## 5. Ce qui reste ouvert (dans l'ordre)
 1. **Les deux yeux jugent bien (70–77 % avec le vrai monde) ; aucune imagination « par case » ne marche**, ni sur l'œil non local (ampleur contre dérive), ni sur l'œil local (rien ne bouge). Le transport de cases est donc à abandonner comme construction.
 2. **Nouvelle façon d'utiliser les latents** (idée de l'user) — imaginer dans un **résumé de la scène** (petit lecteur à attention sur toutes les cases, appris sur le jeu libre par contraste, sans étiquettes), au lieu des 64 cases une par une. Jamais essayé. À décider : sur quel œil (local = cibles propres ×2,2 ; bebe4 = plus avancé, 80k). Risque à mesurer avant de jouer : que le résumé garde la main et oublie l'objet.
