@@ -49,6 +49,8 @@ def monde(nom, names, w, tgt, st, cfg, a, dev, log, t0):
     for j, x in enumerate(names):
         m = Mt[..., j]; q = lambda E: f"moyenne {float(E[..., j][m].mean()):5.2f}, médiane {float(E[..., j][m].median()):5.2f}, 9 fois sur 10 sous {float(E[..., j][m].quantile(0.9)):5.2f}"
         log(f"  {x.upper():<6s} ({int(m.sum())} images où il est dans l'image, {float(m.float().mean()):.0%})\n     PLANCHER (position moyenne) : {q(Ec)}\n     PIXELS bruts des cases      : {q(Ep)}\n     ses LATENTS                 : {q(El)}")
+    for j, x in enumerate(names):               # l'erreur dépend-elle du NUMÉRO de l'image (œil causal : peu de passé au début) ?
+        m = Mt[..., j]; log(f"  {x.upper():<6s} erreur moyenne des LATENTS par numéro d'image (0..{T - 1}) : " + " ".join(f"{float(El[:, t, j][m[:, t]].mean()):.1f}" for t in range(T)) + "  | PIXELS : " + " ".join(f"{float(Ep[:, t, j][m[:, t]].mean()):.1f}" for t in range(T)))
     if "objet" in names:                        # le déplacement de l'objet se lit-il ? (même mesure que av_posgif)
         j = names.index("objet"); sl = slice(2 * j, 2 * j + 2); ok = (Mt[:, 1:, j] & Mt[:, :-1, j]); dt = (Yt[:, 1:, sl] - Yt[:, :-1, sl]) * H; big = (dt.norm(dim=-1) > 0.5) & ok; still = (dt.norm(dim=-1) < 0.05) & ok
         for nm, P in (("PIXELS ", Pp), ("LATENTS", Pl)):
