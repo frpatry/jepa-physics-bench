@@ -52,7 +52,13 @@ def monde(nom, names, w, tgt, st, cfg, a, dev, log, t0):
     for j, x in enumerate(names):               # l'erreur dépend-elle du NUMÉRO de l'image (œil causal : peu de passé au début) ?
         m = Mt[..., j]; log(f"  {x.upper():<6s} erreur moyenne des LATENTS par numéro d'image (0..{T - 1}) : " + " ".join(f"{float(El[:, t, j][m[:, t]].mean()):.1f}" for t in range(T)) + "  | PIXELS : " + " ".join(f"{float(Ep[:, t, j][m[:, t]].mean()):.1f}" for t in range(T)))
     if "objet" in names:                        # le déplacement de l'objet se lit-il ? (même mesure que av_posgif)
-        j = names.index("objet"); sl = slice(2 * j, 2 * j + 2); ok = (Mt[:, 1:, j] & Mt[:, :-1, j]); dt = (Yt[:, 1:, sl] - Yt[:, :-1, sl]) * H; big = (dt.norm(dim=-1) > 0.5) & ok; still = (dt.norm(dim=-1) < 0.05) & ok
+        j = names.index("objet"); sl = slice(2 * j, 2 * j + 2); jm = names.index("main"); mo = Mt[..., j]
+        hd = (Yt[..., sl] - Yt[..., 2 * jm:2 * jm + 2]).norm(dim=-1) * H; hd[~Mt[..., jm]] = 99.0                    # distance main–objet (centres) ; main hors image = loin
+        mvo = torch.zeros_like(mo); mvo[:, 1:] = ((Yt[:, 1:, sl] - Yt[:, :-1, sl]).norm(dim=-1) * H > 0.3)           # l'objet bouge à cette image
+        for nm, E in (("PIXELS ", Ep), ("LATENTS", El)):
+            log(f"  OBJET selon la MAIN, {nm} : " + " | ".join(f"main à {lo}–{hi} px ({int((mo & (hd >= lo) & (hd < hi)).sum())} images) {float(E[..., j][mo & (hd >= lo) & (hd < hi)].mean()):.2f}" for lo, hi in ((0, 5), (5, 8), (8, 12), (12, 100)))
+                + f" || objet immobile {float(E[..., j][mo & ~mvo].mean()):.2f}, objet qui bouge ({int((mo & mvo).sum())} images) {float(E[..., j][mo & mvo].mean()):.2f}")
+        ok = (Mt[:, 1:, j] & Mt[:, :-1, j]); dt = (Yt[:, 1:, sl] - Yt[:, :-1, sl]) * H; big = (dt.norm(dim=-1) > 0.5) & ok; still = (dt.norm(dim=-1) < 0.05) & ok
         for nm, P in (("PIXELS ", Pp), ("LATENTS", Pl)):
             dl = (P[:, 1:, sl] - P[:, :-1, sl]) * H
             log(f"  DÉPLACEMENT de l'objet d'une image à la suivante, {nm} : quand il bouge de > 0.5 px (n={int(big.sum())}) vrai {float(dt[big].norm(dim=-1).mean()):.2f} px, lu {float(dl[big].norm(dim=-1).mean()):.2f} px, direction (cos) {float(F.cosine_similarity(dl[big], dt[big], dim=-1).mean()):+.2f} | immobile (n={int(still.sum())}) : lu {float(dl[still].norm(dim=-1).mean()):.2f} px")
