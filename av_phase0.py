@@ -290,10 +290,10 @@ class FlowHead(nn.Module):
         return F.linear(F.gelu(F.linear(x, w(s.a.weight), w(s.a.bias))), w(s.b.weight), w(s.b.bias))
 
 class Baby0(nn.Module):
-    def __init__(s, din, nv, npf, d, nl, nh, pl, sep, inv_head="attn", resid=False, std_tgt=False, split=False, levels=0, regs=0, reg_frame=False, causal=False, goal_k=0, mv=0, co=0, fl=0, oi=0):
+    def __init__(s, din, nv, npf, d, nl, nh, pl, sep, inv_head="attn", resid=False, std_tgt=False, split=False, levels=0, regs=0, reg_frame=False, causal=False, goal_k=0, mv=0, co=0, fl=0, oi=0, bras=0):
         super().__init__(); s.mv = bool(mv); s.nv = nv
         if oi:                                                         # BÉBÉ v2 (14 nov. 2026) : l'IMAGINATION PAR OBJET, PAS À PAS, À TOUS LES SENS fait partie du bébé (un seul modèle)
-            from av_objimag import ObjImag; s.oi = ObjImag(d, int(round(npf ** 0.5)), T, senses=1, v2=int(oi >= 2))   # oi = 2 : brouillon « bouge / ne bouge pas » + niveaux de fiabilité
+            from av_objimag import ObjImag; s.oi = ObjImag(d, int(round(npf ** 0.5)), T, senses=1, v2=int(oi >= 2), ntch=16 if bras else 8, bras=int(bras))   # oi = 2 : brouillon « bouge / ne bouge pas » + niveaux de fiabilité
         if fl: s.fl_head = FlowHead(d)                                # OÙ ÇA VA (--flow_w) : le déplacement par case relu dans les latents
         if co:                                                         # MOUVEMENT COMMUN (--comove_w) : projection où deux cases du MÊME objet se ressemblent
             s.co_proj = nn.Linear(d, 64); s.co_s = nn.Parameter(torch.tensor(math.log(5.0))); s.co_b = nn.Parameter(torch.zeros(()))
@@ -328,7 +328,7 @@ def baby_from_cfg(cfg, dev):
     Fixe aussi la longueur des séquences du module (T) à celle de l'instantané."""
     global T; T = int(cfg.get("T", 16)); P = cfg["P"]; npf = (H // P) ** 2
     b_ = Baby0(cfg["din"], T * npf, npf, cfg["d"], cfg["nl"], cfg["nh"], cfg["pred_layers"], bool(cfg["sep"]), cfg.get("inv_head", "attn"),
-                 bool(cfg.get("resid", 0)), bool(cfg.get("std_tgt", 0)), bool(cfg.get("split", 0)), int(cfg.get("levels", 0)), int(cfg.get("regs", 0)), bool(cfg.get("reg_frame", 0)), bool(cfg.get("causal", 0)), int(cfg.get("goal_k", 0)), int(cfg.get("mv", 0)), int(cfg.get("co", 0)), int(cfg.get("fl", 0)), int(cfg.get("oi", 0))).to(dev)
+                 bool(cfg.get("resid", 0)), bool(cfg.get("std_tgt", 0)), bool(cfg.get("split", 0)), int(cfg.get("levels", 0)), int(cfg.get("regs", 0)), bool(cfg.get("reg_frame", 0)), bool(cfg.get("causal", 0)), int(cfg.get("goal_k", 0)), int(cfg.get("mv", 0)), int(cfg.get("co", 0)), int(cfg.get("fl", 0)), int(cfg.get("oi", 0)), int(cfg.get("bras", 0))).to(dev)
     b_.enc.loc, b_.enc.loc_layers, b_.enc.loc_t, b_.enc.loc_tgt = int(cfg.get("loc", 0)), int(cfg.get("loc_layers", 2)), int(cfg.get("loc_t", 99)), int(cfg.get("loc_tgt", -1))   # ŒIL LOCAL (l'œil-cible, copié puis rechargé, porte is_tgt = 1)
     return b_
 
@@ -720,7 +720,7 @@ def main():
           f"| commande -> prédicteur seulement | étapes {dict(zip(ORDER, list(starts)))}", flush=True)
     probes = build_probes(a, nv, npf, dev)
     print(f"sonde PIXELS bruts (repère) : main {probes['pix'][0]:.1f} %, objet {probes['pix'][1]:.1f} % de la largeur ({time.time() - t0:.0f}s)", flush=True)
-    torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0) * (2 if a.oi_v2 else 1)).to(dev)
+    torch.manual_seed(a.seed); m = Baby0(din, nv, npf, a.d, a.nl, a.nh, a.pred_layers, bool(a.sep), a.inv_head, bool(a.resid), bool(a.std_tgt), bool(a.split), a.levels, a.regs, bool(a.reg_frame), bool(a.causal), a.goal_k if a.goal_w > 0 else 0, int(a.move_w > 0), int(a.comove_w > 0), int(a.flow_w > 0), int(a.oi_w > 0) * (2 if a.oi_v2 else 1), int(a.bras)).to(dev)
     if a.oi_w > 0 and a.oi_v2: m.oi.mv_on = bool(a.oi_gate)
     m.enc.loc, m.enc.loc_layers, m.enc.loc_t, m.enc.loc_tgt = a.loc, a.loc_layers, a.loc_t, a.loc_tgt      # ŒIL LOCAL (avant la copie : l'œil-cible est local aussi)
     tgt = copy.deepcopy(m.enc).eval(); tgt.is_tgt.fill_(1)                        # (--loc_tgt : seul l'œil-cible est local)
@@ -1041,7 +1041,7 @@ def main():
                         ci_p = torch.from_numpy(np.where(fr_np <= t_o)[0]).to(dev); zp_ = F.layer_norm(tgt(tok[:, ci_p], ci_p.expand(B, -1)).float(), (a.d,))
                         S0 = torch.stack([zp_[:, int((ci_p == nv + j_ * T + t_o).nonzero()[0, 0])] for j_ in range(3)], 1)
                 sens_on = it > a.oi_sens_from
-                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None, noise=(a.oi_noise, a.oi_sens_noise, a.oi_sens_drop) if a.oi_v2 and (a.oi_noise > 0 or a.oi_sens_noise > 0 or a.oi_sens_drop > 0) else None)
+                pl_, f_o, o_o, (_, _, SN_) = m.oi.roll(Z0, cmd.float(), tok[:, nv + 2 * T:, :4].float(), tok[:, nv + T:nv + 2 * T, :16 if a.bras else 8].float(), t_o, k_o, zero_flow=ko <= a.oi_warm, sens=S0 if sens_on else None, noise=(a.oi_noise, a.oi_sens_noise, a.oi_sens_drop) if a.oi_v2 and (a.oi_noise > 0 or a.oi_sens_noise > 0 or a.oi_sens_drop > 0) else None)
                 if a.oi_chg_w > 0:                                       # SURPOIDS là où les latents-cibles CHANGENT vraiment depuis le présent (horloge retirée = moyenne du lot, par case) : tout dans les latents
                     ol = 0.0; cw_m = 0.0
                     for j, q in enumerate(pl_):
@@ -1135,8 +1135,8 @@ def main():
                     if "av_phase0" in sys.modules: sys.modules["av_phase0"].T = T
                     def oi_lat(b_):
                         tk_, cm_ = to_tok0(b_, st, VIEW["0e"], a.P, dev); B_ = len(tk_); za_ = F.layer_norm(tgt(tk_, torch.arange(tk_.size(1), device=dev).expand(B_, -1)).float(), (a.d,))
-                        return za_[:, :nv].view(B_, T, npf, a.d), cm_, tk_[:, nv + 2 * T:, :4], tk_[:, nv + T:nv + 2 * T, :8], za_[:, nv:nv + 3 * T].view(B_, 3, T, a.d)
-                    oi_exam = av_objimag.build_exam(m.oi, oi_lat, {k_: x_ for k_, x_ in wkw.items() if k_ not in ("nohand", "same_col", "circ")}, a.obj_scale, T, nP, a.P, npf, a.oi_eval, a.oi_kmax, 1, 0, 1, lambda s_: print(s_, flush=True), t0)
+                        return za_[:, :nv].view(B_, T, npf, a.d), cm_, tk_[:, nv + 2 * T:, :4], tk_[:, nv + T:nv + 2 * T, :16 if a.bras else 8], za_[:, nv:nv + 3 * T].view(B_, 3, T, a.d)
+                    oi_exam = av_objimag.build_exam(m.oi, oi_lat, {k_: x_ for k_, x_ in wkw.items() if k_ not in ("nohand", "same_col", "circ")}, a.obj_scale, T, nP, a.P, npf, a.oi_eval, a.oi_kmax, 1, 0, 1, lambda s_: print(s_, flush=True), t0, bras=int(a.bras))
                 ro_ = oi_exam(f"IMAGINATION PAR OBJET au pas {it}"); state.setdefault("oi_exams", []).append((it, ro_)); g_ = lambda k_: ro_.get(k_, float("nan"))
                 ok5 = g_("amp_k8") >= 0.5 and g_("cos_k8") >= 0.8 and g_("immobile_k8") <= 0.5
                 print(f">>> CRITÈRE étape 5 (imaginer les objets, 8 pas) — objet poussé : {g_('amp_k8'):.0%} de l'amplitude (≥ 50 %), direction {g_('cos_k8'):+.2f} (≥ 0.80), immobile {g_('immobile_k8'):.2f} px (≤ 0.50) : {'PASSÉ' if ok5 else 'NON ATTEINT'}", flush=True)

@@ -22,8 +22,10 @@ from av_judge import auc
 
 
 class ObjImag(nn.Module):
-    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0, move=0, head=0, self_hand=0):
-        super().__init__(); s.blur = blur; s.move = move; s.head = head; s.last_move = None; s.self_hand = self_hand; s.hand_r = 0.55; s.last_lw = None
+    def __init__(s, d, nP, T, h=192, nl=2, beta=6.0, co=None, gate=0, audio=0, senses=0, v2=0, anchor=0, blur=0, move=0, head=0, self_hand=0, ntch=8, bras=0):
+        super().__init__(); s.ntch, s.bras = ntch, bras   # BRAS (27 déc. 2026) : toucher à 16 valeurs, bras senti = 2 angles + 2 vitesses d'angle (au lieu de la position de la main), gestes = vitesses d'angle
+        assert not (bras and self_hand), "--self_hand suppose la position de la main sentie : pas avec le bras (angles seulement)"
+        s.blur = blur; s.move = move; s.head = head; s.last_move = None; s.self_hand = self_hand; s.hand_r = 0.55; s.last_lw = None
         # self_hand (8 déc. 2026, idée user : « on n'imagine pas sa main, on la sent ») : av_share_diag = 98 % du gradient de la tête de déplacement vient de la main et s'oppose à celui de l'objet qui bouge.
         # Les grains situés là où il SENT sa main (sens du bras ; carré de demi-côté hand_r cases) suivent le GESTE, sans passer par la tête ; ils ne comptent ni dans la moyenne des groupes ni dans le repère du frein
         # « chose » ; et les cases où il sentira sa main pèsent 10× moins dans la perte (last_lw). Il VOIT toujours sa main (rien n'est effacé) : il n'a plus à la dessiner.
@@ -49,7 +51,7 @@ class ObjImag(nn.Module):
             s.aud_in = nn.Linear(d, h); nn.init.zeros_(s.aud_in.weight); nn.init.zeros_(s.aud_in.bias)
             s.aud_full = nn.Sequential(nn.Linear(h, h), nn.GELU(), nn.Linear(h, d))      # le son du pas, d'après la SCÈNE et le geste
             s.aud_body = nn.Sequential(nn.Linear(6, h), nn.GELU(), nn.Linear(h, d))      # le son que ferait SON CORPS seul (geste + main sentie) : l'écart = « j'ai fait du bruit avec quelque chose »
-        s.inp = nn.Linear(d, h); s.pos = nn.Parameter(torch.randn(1, s.npf, h) * 0.02); s.cond = nn.Sequential(nn.Linear(16, h), nn.GELU(), nn.Linear(h, h)); s.kemb = nn.Embedding(16, h)
+        s.inp = nn.Linear(d, h); s.pos = nn.Parameter(torch.randn(1, s.npf, h) * 0.02); s.cond = nn.Sequential(nn.Linear(8 + ntch, h), nn.GELU(), nn.Linear(h, h)); s.kemb = nn.Embedding(16, h)
         s.tr = nn.TransformerEncoder(nn.TransformerEncoderLayer(h, 4, 2 * h, batch_first=True, dropout=0.0, activation="gelu"), nl)
         s.flow = nn.Linear(h, 2); nn.init.zeros_(s.flow.weight); nn.init.zeros_(s.flow.bias); s.objh = nn.Linear(h, 1)
         s.proj = nn.Linear(d, 64); s.ps = nn.Parameter(torch.tensor(math.log(5.0)))
@@ -96,7 +98,8 @@ def _roll(s, Zt, cmd, prop, tch, t, k, zero_flow=False, aud=None, sens=None, noi
     if sh: hw = (2 * box(cas(prop[:, t, :2].float()))).clamp(0, 1).unsqueeze(-1)   # grains qui SONT la main au départ (ils le restent)   # noise = (bruit max de la scène lue, bruit max d'un sens, part de sens absents) : ENTRAÎNEMENT seulement, tiré par pas et par sens
     for j in range(1, k + 1):
         g = cmd[:, t + j]
-        if j > 1: gp = cmd[:, t + j - 1]; pr = torch.cat([pr[:, :2] + 0.1 * gp, gp], -1)                # main SENTIE mise à jour par le geste déjà fait (pas de proprioception du futur)
+        if j > 1: gp = cmd[:, t + j - 1]; pr = torch.cat([pr[:, :2] + (gp * gp.new_tensor([0.2 / math.pi, 0.1 / math.pi]) if getattr(s, "bras", 0) else 0.1 * gp), gp], -1)   # bras : angles sentis (épaule normée ×2/π, coude ×1/π, cf. to_tok0) + geste (vitesse d'angle / 0.1)
+                       # main SENTIE mise à jour par le geste déjà fait (pas de proprioception du futur)
         cd = torch.cat([g, g, pr, tch[:, t] if j == 1 else torch.zeros_like(tch[:, t])], -1)
         if sh: LW.append(1 - 0.9 * box(cas((pr[:, :2] + 0.1 * g).float())))   # là où il sentira sa main à t+j : presque pas de perte
         Zin, sin_ = Zc, sens
@@ -156,7 +159,7 @@ ObjImag.roll = _roll
 
 def _things(s, Z, prop):
     """OÙ SONT LES CHOSES ? Z (B, npf, d) latents (vus ou imaginés), prop (B, 4) main sentie -> « chose » par case (B, npf), sans geste ni toucher."""
-    cd = torch.cat([torch.zeros(len(Z), 4, device=Z.device), prop, torch.zeros(len(Z), 8, device=Z.device)], -1)
+    cd = torch.cat([torch.zeros(len(Z), 4, device=Z.device), prop, torch.zeros(len(Z), getattr(s, "ntch", 8), device=Z.device)], -1)
     return torch.sigmoid(s.objh(s.tr(s.inp(Z) + s.pos + s.cond(cd).unsqueeze(1) + s.kemb(torch.ones(len(Z), dtype=torch.long, device=Z.device)).unsqueeze(1)))).squeeze(-1)
 ObjImag.things = _things
 
@@ -164,13 +167,21 @@ ObjImag.things = _things
 def cond_of(cmd, prop, tch, t, k): return torch.cat([cmd[:, t + 1:t + k + 1].sum(1), cmd[:, t + 1], prop[:, t], tch[:, t]], -1)
 
 
-def build_exam(m, latents, wkw, sc, T, nP, P_, npf, n_eval, kmax, chain, audio, senses, log, t0_):
+def build_exam(m, latents, wkw, sc, T, nP, P_, npf, n_eval, kmax, chain, audio, senses, log, t0_, bras=0):
     """EXAMEN du module (instruments : positions et masques du monde ; sondes linéaires) -> exam(tag) qui rend les mesures-clés (critères du bébé v2) :
     amp_k8 (objet poussé de 4–8 px : part de l'amplitude imaginée), cos_k8, immobile_k8 (dérive en px), sens{0,1,2}_pres_k8 (ouïe, toucher, bras imaginés :
     sonde « l'objet va bouger », main près), transport{i}_pres_k8 (lecture apprise sur le vrai, appliquée à l'imaginé)."""
     # ---------- données d'examen (instruments : masques et positions du monde)
     we = {**wkw, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0}; EV = []
     for c0 in range(0, n_eval, 250):
+        if bras:                                   # MONDE DU BRAS : pas de masques rendus -> instruments tirés de l'image SANS le bras (XNH) : objet = pixels allumés de XNH, bras = pixels où X ≠ XNH ;
+            from av_bras0 import gen_bras_stage  # « main » = les cases du bras à moins d'une case et demie de la main (le reste du bras TOURNE : son déplacement moyen n'est pas celui de la main)
+            w0 = gen_bras_stage(min(250, n_eval - c0), "0e", T, H, seed=555_000 + c0 // 250, **{**wkw, "nobj": (1, 1), "nohand": True}); nc = len(w0["X"])
+            cas = lambda M_: M_.astype(np.float32).reshape(nc, T, nP, P_, nP, P_).mean((3, 5)).reshape(nc, T, npf)
+            fo_, fa_ = cas(w0["XNH"].max(-1) > 0.05), cas(np.abs(w0["X"] - w0["XNH"]).max(-1) > 0.05)
+            ctr = np.stack([(np.arange(npf) % nP + 0.5) / nP, (np.arange(npf) // nP + 0.5) / nP], -1); near_h = np.abs(ctr[None, None] - np.nan_to_num(w0["HAND"], nan=-9.0)[:, :, None]).max(-1) < 1.5 / nP
+            EV.append((to_torch(to_np([w0])), torch.from_numpy(fo_), torch.from_numpy(np.where(near_h, fa_, np.minimum(fa_, 0.3))), torch.from_numpy(np.nan_to_num(w0["POS"][:, :, 0]) * H).float(), torch.from_numpy(np.nan_to_num(w0["HAND"]) * H).float(),
+                       torch.from_numpy(np.abs(w0["TOUCH"]).sum(-1) > 0))); continue
         w0 = gen_world0(min(250, n_eval - c0), "0e", T, H, seed=555_000 + c0 // 250, nobj=(1, 1), masks=True, **{**we, "obj_scale": 1.0 if (c0 // 250) % 2 else sc}); MK = w0["MASK"]; nc = len(MK)
         fc = (MK.reshape(nc, T, MK.shape[2], nP, P_, nP, P_).mean((4, 6)) / 255).reshape(nc, T, MK.shape[2], npf)
         EV.append((to_torch(to_np([w0])), torch.from_numpy(fc[:, :, 0].astype(np.float32)), torch.from_numpy(fc[:, :, -1].astype(np.float32)), torch.from_numpy(w0["POS"][:, :, 0] * H).float(), torch.from_numpy(w0["HAND"] * H).float(),
