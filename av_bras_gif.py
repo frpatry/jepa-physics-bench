@@ -28,15 +28,15 @@ class Glob(torch.nn.Module):
     def forward(s, x): return s.f((x.flatten(1) - s.m) / s.sd)
 
 
-def lecteur(Z, Y, M, ntr, steps, dev, glob=False):
+def lecteur(Z, Y, M, ntr, steps, dev, glob=False, extra=None):
     """glob=True : Z (n, T, 1, D), lecteur global Glob. Sinon LocalReader sur Z (n, T, npf, d) -> positions (n, T, 2k) ; M (n, T, k) = la chose est dans l'image (seule apprise). Rend les positions lues sur les scènes >= ntr."""
-    n, T, npf, d = Z.shape; k = M.shape[-1]; Ztr, Ytr, Mtr = Z[:ntr].flatten(0, 1), Y[:ntr].flatten(0, 1), M[:ntr].flatten(0, 1).repeat_interleave(2, -1).float()
+    n, T, npf, d = Z.shape; k = M.shape[-1]; De = 0 if extra is None else extra.shape[-1]; get = (lambda A, E, i: A[i]) if extra is None else (lambda A, E, i: torch.cat([A[i], E[i].expand(-1, npf, -1)], -1)); Etr = None if extra is None else extra[:ntr].flatten(0, 1); Ztr, Ytr, Mtr = Z[:ntr].flatten(0, 1), Y[:ntr].flatten(0, 1), M[:ntr].flatten(0, 1).repeat_interleave(2, -1).float()
     mu = (Ytr * Mtr).sum(0) / Mtr.sum(0).clamp(min=1); sd = (((Ytr - mu) ** 2 * Mtr).sum(0) / Mtr.sum(0).clamp(min=1)).sqrt() + 1e-6; torch.manual_seed(0)
-    ro = (Glob(d, 2 * k, Ztr.float().mean(0).flatten(), Ztr.float().std(0).flatten() + 1e-3) if glob else LocalReader(d, npf, 2 * k, mu=mu, sd=sd)).to(dev); opt = torch.optim.AdamW(ro.parameters(), 3e-4, weight_decay=0.05); sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    ro = (Glob(d, 2 * k, Ztr.float().mean(0).flatten(), Ztr.float().std(0).flatten() + 1e-3) if glob else LocalReader(d + De, npf, 2 * k, mu=mu, sd=sd)).to(dev); opt = torch.optim.AdamW(ro.parameters(), 3e-4, weight_decay=0.05); sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
     for _ in range(steps):
-        bi = torch.randint(0, len(Ztr), (256,)); m_ = Mtr[bi].to(dev); l = (((ro(Ztr[bi].to(dev).float()) - ((Ytr[bi] - mu) / sd).to(dev)) ** 2) * m_).sum() / m_.sum().clamp(min=1); opt.zero_grad(); l.backward(); opt.step(); sch.step()
-    ro.eval(); Zt = Z[ntr:].flatten(0, 1)
-    with torch.no_grad(): P = torch.cat([(ro(Zt[i:i + 512].to(dev).float()).cpu() * sd + mu) for i in range(0, len(Zt), 512)]).view(n - ntr, T, 2 * k)
+        bi = torch.randint(0, len(Ztr), (256,)); m_ = Mtr[bi].to(dev); l = (((ro(get(Ztr, Etr, bi).to(dev).float()) - ((Ytr[bi] - mu) / sd).to(dev)) ** 2) * m_).sum() / m_.sum().clamp(min=1); opt.zero_grad(); l.backward(); opt.step(); sch.step()
+    ro.eval(); Zt = Z[ntr:].flatten(0, 1); Et = None if extra is None else extra[ntr:].flatten(0, 1)
+    with torch.no_grad(): P = torch.cat([(ro(get(Zt, Et, slice(i, i + 512)).to(dev).float()).cpu() * sd + mu) for i in range(0, len(Zt), 512)]).view(n - ntr, T, 2 * k)
     return P, mu
 
 
@@ -45,18 +45,19 @@ def monde(nom, names, w, tgt, st, cfg, a, dev, log, t0):
     b = to_torch(to_np([w])); X = w["X"]; pts = {"objet": w["POS"][:, :, 0], "main": w["HAND"], "coude": w["ELBOW"]}
     Y = torch.from_numpy(np.nan_to_num(np.concatenate([pts[x] for x in names], -1))).float()                         # (n, T, 2k) dans [0, 1]
     M = torch.from_numpy(np.stack([np.isfinite(pts[x]).all(-1) & np.all((pts[x] > 0.02) & (pts[x] < 0.98), axis=-1) for x in names], -1))   # (n, T, k) : dans l'image
-    Z, ZA, ZS, RAW, PX = [], [], [], [], []; ia = torch.arange(nv + 3 * T, device=dev); par_im = lambda z: torch.stack([z[:, nv + j * T:nv + (j + 1) * T] for j in range(3)], 2).flatten(2)[:, :, None]   # (B, T, 1, 3·…) ouïe | toucher | bras
+    Z, ZS, RAW, PX = [], [], [], []; ia = torch.arange(nv + 3 * T, device=dev); par_im = lambda z: torch.stack([z[:, nv + j * T:nv + (j + 1) * T] for j in range(3)], 2).flatten(2)[:, :, None]   # (B, T, 1, 3·…) ouïe | toucher | bras
     with torch.no_grad():
         for i in range(0, n, 50):
             tok, _ = to_tok0({kk: x[i:i + 50] for kk, x in b.items()}, st, v, P_, dev)
             Z.append(F.layer_norm(tgt(tok[:, :nv], ix.expand(len(tok), -1)).float(), (d,)).view(-1, T, npf, d).half().cpu()); PX.append(tok[:, :nv, :P_ * P_ * 3].float().view(-1, T, npf, P_ * P_ * 3).half().cpu())
             za = F.layer_norm(tgt(tok, ia.expand(len(tok), -1)).float(), (d,))                                       # TOUS LES SENS donnés (vue, ouïe, toucher, sens du bras)
-            ZA.append(za[:, :nv].reshape(-1, T, npf, d).half().cpu()); ZS.append(par_im(za).half().cpu()); RAW.append(par_im(tok.float()).half().cpu())
-    Z, ZA, ZS, RAW, PX = (torch.cat(x) for x in (Z, ZA, ZS, RAW, PX)); ntr = int(0.8 * n); Yt, Mt = Y[ntr:], M[ntr:]
+            ZS.append(par_im(za).half().cpu()); RAW.append(par_im(tok.float()).half().cpu())
+    Z, ZS, RAW, PX = (torch.cat(x) for x in (Z, ZS, RAW, PX)); ntr = int(0.8 * n); Yt, Mt = Y[ntr:], M[ntr:]
     Pv, mu = lecteur(Z, Y, M, ntr, a.steps, dev); Pp, _ = lecteur(PX, Y, M, ntr, a.steps, dev); Pc = mu.expand_as(Pv)
-    Pl, _ = lecteur(ZA, Y, M, ntr, a.steps, dev); Ps, _ = lecteur(ZS, Y, M, ntr, a.steps, dev, glob=True); Pr, _ = lecteur(RAW, Y, M, ntr, a.steps, dev, glob=True)
+    # TOUS LES SENS : l'œil est encodé à part (--sep : la fusion = le prédicteur) -> le lecteur reçoit chaque case de vue + les 3 cases des sens de l'image
+    Pl, _ = lecteur(Z, Y, M, ntr, a.steps, dev, extra=ZS); Ps, _ = lecteur(ZS, Y, M, ntr, a.steps, dev, glob=True); Pr, _ = lecteur(RAW, Y, M, ntr, a.steps, dev, glob=True)
     err = lambda P: (P - Yt).view(n - ntr, T, k, 2).norm(dim=-1) * H; El, Ep, Ec, Ev, Es, Er = err(Pl), err(Pp), err(Pc), err(Pv), err(Ps), err(Pr)
-    VAR = (("PIXELS bruts (cases de vue)           ", Ep, Pp), ("LATENTS vue seule (cases de vue)      ", Ev, Pv), ("LATENTS TOUS LES SENS (cases de vue)  ", El, Pl),
+    VAR = (("PIXELS bruts (cases de vue)           ", Ep, Pp), ("LATENTS vue seule (cases de vue)      ", Ev, Pv), ("LATENTS TOUS LES SENS (vue + 3 sens)  ", El, Pl),
            ("sens BRUTS sans la vue (ouïe+toucher+bras)", Er, Pr), ("LATENTS des 3 cases des sens, tout donné", Es, Ps))
     log(f"\n===== {nom} : {n} scènes, lecteur appris sur {ntr}, lu sur {n - ntr} jamais vues | erreur en px (image de {H} px) | {time.time() - t0:.0f}s")
     for j, x in enumerate(names):
