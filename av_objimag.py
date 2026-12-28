@@ -286,25 +286,26 @@ def main():
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
+    br = int(cfg.get("bras", 0)); av_phase0.BRAS = bool(br)      # MONDE DU BRAS (28 déc. 2026) : le module seul sur l'œil gelé du bébé au bras (films, toucher à 16 valeurs, angles sentis) ; fixé AVANT les ouvriers
     for q in tgt.parameters(): q.requires_grad_(False)
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; ix = torch.arange(nv, device=dev)
     co = {"weight": ck["m"]["co_proj.weight"], "bias": ck["m"]["co_proj.bias"]} if "co_proj.weight" in ck["m"] else None
     assert a.chain or not (a.audio or a.senses), "--audio / --senses : avec --chain 1"
-    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand).to(dev)
+    m = ObjImag(d, nP, T, co=co, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand, ntch=16 if br else 8, bras=br).to(dev)
     if a.init_baby: r_ = m.load_state_dict({k_[3:]: x_ for k_, x_ in ck["m"].items() if k_.startswith("oi.")}, strict=False); print(f"module de départ : celui du bébé (manquant : {r_.missing_keys}, en trop : {r_.unexpected_keys})", flush=True)
     if a.init: r_ = m.load_state_dict(torch.load(a.init, map_location=dev, weights_only=False)["m"], strict=False); print(f"module de départ : {a.init} (neuf : {sorted({k.split('.')[0] for k in r_.missing_keys})})", flush=True)
     opt = torch.optim.AdamW(m.parameters(), a.lr, weight_decay=0.01); sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.05)
     wkw = {k: x for k, x in cfg.get("wkw", {}).items() if k not in ("nohand", "same_col", "circ")}
     if a.obj_scale > 0: wkw["obj_scale"] = a.obj_scale                                                # (comparer des yeux de lignées différentes dans le MÊME monde)
     sc = float(wkw.get("obj_scale", 1.0))
-    log(f"IMAGINATION PAR OBJET, purement latente (œil GELÉ, pas {ck['state']['it']}) : {sum(q.numel() for q in m.parameters()) / 1e6:.2f} M de paramètres, {a.steps} pas, lots de {a.bs}, horizons 1..{a.kmax}")
+    log(f"IMAGINATION PAR OBJET, purement latente (œil GELÉ, pas {ck['state']['it']}{', MONDE DU BRAS' if br else ''}) : paramètres qui APPRENNENT {sum(q.numel() for q in m.parameters() if q.requires_grad) / 1e6:.2f} M (le module seul ; œil {sum(q.numel() for q in tgt.parameters() if q.requires_grad)}), {a.steps} pas, lots de {a.bs}, horizons 1..{a.kmax}")
 
     @torch.no_grad()
     def latents(b):                              # lot -> vrais latents (B, T, npf, d), condition par instant
         tok, cmd = to_tok0(b, st, v, P_, dev); B = len(tok); za = F.layer_norm(tgt(tok, torch.arange(tok.size(1), device=dev).expand(B, -1)).float(), (d,))   # tous ses sens (la vue en sort identique)
-        return za[:, :nv].view(B, T, npf, d), cmd, tok[:, nv + 2 * T:, :4], tok[:, nv + T:nv + 2 * T, :8], za[:, nv:nv + 3 * T].view(B, 3, T, d)   # + ouïe, toucher, bras (B, 3, T, d)
+        return za[:, :nv].view(B, T, npf, d), cmd, tok[:, nv + 2 * T:, :4], tok[:, nv + T:nv + 2 * T, :16 if br else 8], za[:, nv:nv + 3 * T].view(B, 3, T, d)   # + ouïe, toucher, bras (B, 3, T, d)
 
-    exam = build_exam(m, latents, wkw, sc, T, nP, P_, npf, a.n_eval, a.kmax, a.chain, a.audio, a.senses, log, t_)
+    exam = build_exam(m, latents, wkw, sc, T, nP, P_, npf, a.n_eval, a.kmax, a.chain, a.audio, a.senses, log, t_, bras=br)
 
     if a.exam0: exam("au pas 0 (avant tout entraînement)")
     if a.exam0 == 2: return
@@ -362,7 +363,7 @@ def main():
             log(f"  pas {it:5d} | perte {ma[0]:.4f} | sans déplacement (recopier + horloge) {ma[1]:.4f} | recopier {ma[2]:.4f} | déplacement moyen {ma[3]:.2f} px, plus grand de l'image {ma[4]:.2f} px | « chose » moyenne {ma[5]:.2f} | {time.time() - t_:.0f}s"
                 + (f" || CONTRASTE de scène : la vraie image du pas est la plus proche de l'imaginé {msc[0]:.0%} (hasard {1 / T:.0%}) | quand la scène a vraiment changé, imaginé plus près du vrai que de « rien n'a bougé » {msc[1]:.0%} | température {msc[2]:.3f}" if msc is not None else ""))
         if it % a.eval_every == 0 or it == a.steps:
-            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand), it=it, base=a.ckpt), a.out)
+            exam(f"au pas {it}"); torch.save(dict(m=m.state_dict(), cfg=dict(d=d, nP=nP, T=T, gate=a.gate, audio=a.audio, senses=a.senses, anchor=a.anchor, blur=a.blur, move=a.move, head=a.head, self_hand=a.self_hand, ntch=16 if br else 8, bras=br), it=it, base=a.ckpt), a.out)
     log(f"total {time.time() - t_:.0f}s")
 
 
