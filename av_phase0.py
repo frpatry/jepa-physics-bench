@@ -33,10 +33,11 @@ from av_dev import blur
 from av_dev_long import stereo
 from av_world0 import gen_world0 as _gen_world0, VIEW
 from av_bras0 import gen_bras_stage
+BRAS_KW = {}                                                           # --bras 2 (29 déc. 2026) : réglages des NOUVEAUX SENS du bras (sens=2, nmain=16), appliqués à tous les mondes fabriqués ici (examens compris)
 BRAS = False                                                           # --bras 1 (25 déc. 2026, conception_bras.md) : le monde est « mon bras » (av_bras0) au lieu de la main qui flotte
 
 def gen_world0(n, stage="0a", T=16, H=32, seed=0, **kw):
-    return gen_bras_stage(n, stage, T, H, seed=seed, **kw) if BRAS else _gen_world0(n, stage, T, H, seed=seed, **kw)
+    return gen_bras_stage(n, stage, T, H, seed=seed, **{**BRAS_KW, **kw}) if BRAS else _gen_world0(n, stage, T, H, seed=seed, **kw)
 from vjepa import _idx, _gather, sigreg
 
 T, H = 16, 32
@@ -373,9 +374,9 @@ def to_tok0(b, st, v, P, dev):
     vis = X.reshape(B, T, nP, P, nP, P, 3).permute(0, 1, 2, 4, 3, 5, 6).reshape(B, T * nP * nP, P * P * 3); nv = vis.size(1)
     a = (stereo(b["A"].to(dev).float()).reshape(B, T, -1) - st["amu"]) / st["asd"]
     tch = b["TOUCH"].to(dev).float() / st["tsd"]; pr = b["PROP"].to(dev).float(); br = bool(st.get("bras"))
-    pr = torch.cat([(pr[..., :1] - 0.5) * 2, pr[..., 1:2], pr[..., 2:] / 0.1], -1) if br else torch.cat([(pr[..., :2] - 0.5) * 2, pr[..., 2:] / 0.05], -1)   # bras : (angle épaule, angle coude, vitesses d'angle)
+    pr = torch.cat([(pr[..., :1] - 0.5) * 2, pr[..., 1:2], pr[..., 2:4] / 0.1, pr[..., 4:]], -1) if br else torch.cat([(pr[..., :2] - 0.5) * 2, pr[..., 2:] / 0.05], -1)   # bras : (angle épaule, angle coude, vitesses d'angle)
     tok = torch.zeros(B, nv + 3 * T, a.size(-1), device=dev)
-    tok[:, :nv, :vis.size(-1)] = vis; tok[:, nv:nv + T] = a; tok[:, nv + T:nv + 2 * T, :tch.size(-1)] = tch; tok[:, nv + 2 * T:, :4] = pr
+    tok[:, :nv, :vis.size(-1)] = vis; tok[:, nv:nv + T] = a; tok[:, nv + T:nv + 2 * T, :tch.size(-1)] = tch; tok[:, nv + 2 * T:, :pr.size(-1)] = pr      # bras 2 : 6 valeurs (angles, vitesses d'angle, où est son corps)
     if st.get("mv"): tok[:, :nv, -1] = move_map(X, st["mv"], P).reshape(B, nv)   # SENS DU MOUVEMENT : dernière colonne des jetons de vue (l'œil ne la lit pas, cf. Baby0.hear)
     return tok, b["CMD"].to(dev).float() / (0.1 if br else 0.05)
 
@@ -686,7 +687,7 @@ def main():
     p.add_argument("--lr_peak", type=float, default=0.3)
     p.add_argument("--stop_at", type=int, default=0, help="arrêter (avec sauvegarde) à ce pas — essais courts qu'on peut ensuite PROLONGER")
     p.add_argument("--replay", type=float, default=0.3, help="part du lot tirée des étapes déjà vécues")
-    p.add_argument("--bras", type=int, default=0, help="1 = MONDE « MON BRAS » (25 déc. 2026, av_bras0, conception_bras.md) : bras articulé visible, senti (angles, toucher 16 valeurs), commandé par les angles ; de ZÉRO seulement")
+    p.add_argument("--bras", type=int, default=0, help="2 = le même avec les NOUVEAUX SENS (29 déc. 2026 : toucher 32 zones le long du bras et autour de la main, un seul corps, côté du corps senti) | 1 = MONDE « MON BRAS » (25 déc. 2026, av_bras0, conception_bras.md) : bras articulé visible, senti (angles, toucher 16 valeurs), commandé par les angles ; de ZÉRO seulement")
     p.add_argument("--sep", type=int, default=1); p.add_argument("--workers", type=int, default=6)
     p.add_argument("--exam_every", type=int, default=5000); p.add_argument("--ckpt_every", type=int, default=2500)
     p.add_argument("--amp", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="précision : auto = bf16 si GPU A100+ sinon fp16 (Kaggle T4/P100)"); p.add_argument("--n_probe", type=int, default=300); p.add_argument("--ckpt", type=str, default="/content/phase0.pt"); p.add_argument("--seed", type=int, default=0)
@@ -702,19 +703,23 @@ def main():
     assert not (a.move_w > 0 and (a.levels or a.regs or a.split or a.resid or (a.ctx_w > 0 and a.ctx_on == "pred"))), "sens du mouvement : prédicteur unique, perte de contexte dans l'œil"
     assert not (a.curious > 1 and a.levels), "curiosité : sans pyramide"
     assert not (a.regs and (a.levels or a.split or a.resid or (a.ctx_w > 0 and a.ctx_on == "pred"))), "cases résumé : sans pyramide/split/resid, perte de contexte dans l'œil"
-    global T, BRAS; T = a.T; BRAS = bool(a.bras)                               # longueur des séquences, monde (tout le module les lit ici ; fixés AVANT la création des ouvriers)
+    global T, BRAS; T = a.T; BRAS = bool(a.bras)
+    if a.bras == 2: BRAS_KW.update(sens=2, nmain=16)                               # longueur des séquences, monde (tout le module les lit ici ; fixés AVANT la création des ouvriers)
     torch.backends.cuda.matmul.allow_tf32 = True; rng = np.random.default_rng(a.seed)
-    nP = H // a.P; npf = nP * nP; nv = T * npf; din = (a.P * a.P * 3, 4 * NB, 16 if a.bras else 8, 4)
+    nP = H // a.P; npf = nP * nP; nv = T * npf; din = (a.P * a.P * 3, 4 * NB, 64 if a.bras == 2 else 16 if a.bras else 8, 6 if a.bras == 2 else 4)   # bras 2 : toucher 32 zones × (choc, appui), sens du bras à 6 valeurs
     bud = [int(x) for x in a.budgets.split(",")]; starts = np.cumsum([0] + bud)          # début de 0a, 0b, 0c, 0d, 0e
     def stage_of(it):
         j = min(int(np.searchsorted(starts, it - 1, side="right")) - 1, 4)          # pas 1..budget -> 0a, etc.
         f = (it - 1 - starts[j]) / bud[j] if j < 4 else 0.0; return ORDER[j], min(f, 1.0)
     wkw = dict(p_obj=a.p_obj, mob_size=a.mob_size, p_parent=a.parent, **({"blind": True} if a.blind else {}), **({"circ": a.circ} if a.circ > 0 else {}), **({"pause": False} if a.no_pause else {}), **({"echo": a.echo} if a.echo > 0 else {}), **({"damp": a.damp} if a.damp > 0 else {}), **({"shape_phys": True} if a.shape_phys else {}), **({"obj_scale": a.obj_scale} if a.obj_scale != 1.0 else {}), **({"push": a.push_play} if a.push_play > 0 else {}), **({"vary": a.vary_play} if a.vary_play > 0 else {}), **({"nohand": True} if (a.goal_w > 0 and a.goal_nohand) or a.hand_hidden > 0 else {}))
     if a.p_auto >= 0: wkw["p_auto"] = a.p_auto
+    if a.bras == 2: wkw.update(BRAS_KW)                                         # voyage dans cfg["wkw"] : les scripts aval refont le même monde
     ws = to_np([gen_world0(300, s_, T, H, seed=99 + j, **wkw) for j, s_ in enumerate(ORDER)])          # normalisation des sens
     A0 = stereo(torch.from_numpy(ws["A"]).float()).reshape(-1, T, 4 * NB)
     st = dict(amu=A0.mean((0, 1)).to(dev), asd=(A0.std((0, 1)) + 1e-4).to(dev), tsd=torch.from_numpy(ws["TOUCH"]).std((0, 1)).clamp_min(0.01).to(dev))
-    if a.bras: st["bras"] = 1                                                   # voyage avec la normalisation : to_tok0 sait lire les angles (examens et scripts aval compris)
+    if a.bras == 2:                                                             # 64 valeurs dont beaucoup rarement actives : UNE échelle pour tous les chocs, UNE pour tous les appuis (sinon une zone rare pèserait 10 fois plus)
+        tt_ = torch.from_numpy(ws["TOUCH"]).float(); st["tsd"] = torch.stack([tt_[..., 0::2].std().clamp_min(0.01), tt_[..., 1::2].std().clamp_min(0.01)]).repeat(tt_.size(-1) // 2).to(dev)
+    if a.bras: st["bras"] = int(a.bras)                                                   # voyage avec la normalisation : to_tok0 sait lire les angles (examens et scripts aval compris)
     if a.move_w > 0: st["mv"] = a.move_thr                                      # la carte « ça bouge ici » voyage avec la normalisation (to_tok0 partout)
     print(f"GPU {torch.cuda.get_device_name(0) if dev == 'cuda' else 'cpu'} | {T} frames × ({npf} patches + ouïe + toucher + bras) = {nv + 3 * T} tokens "
           f"| commande -> prédicteur seulement | étapes {dict(zip(ORDER, list(starts)))}", flush=True)
