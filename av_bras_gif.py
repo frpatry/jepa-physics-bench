@@ -105,7 +105,6 @@ def main():
     m = baby_from_cfg(cfg, dev); m.load_state_dict(ck["m"]); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); del m
     wkw = cfg.get("wkw", {}); log(f"QU'A APPRIS LE BÉBÉ « MON BRAS » ? {a.ckpt} (pas {ck['state']['it']}) | œil-cible gelé, VUE SEULE et TOUS LES SENS | monde : {wkw}")
     br = bool(cfg.get("bras", 0)); av_phase0.BRAS = br          # 29 déc. 2026 : même lecture sur un bébé de l'ANCIEN monde (main qui flotte, pas de coude) pour comparer les deux yeux
-    if not br: wkw = {k: x for k, x in wkw.items() if k not in ("circ", "same_col")}
     mk = gen_bras_stage if br else av_phase0.gen_world0; keys = ("X", "A", "TOUCH", "PROP", "CMD", "POS", "HAND") + (("ELBOW",) if br else ()); corps = ["main", "coude"] if br else ["main"]
     gen = lambda seed, **kw: {k: np.concatenate([w[k] for w in ws]) for ws in [[mk(min(500, a.n - c), "0e", T, H, seed=seed + c // 500, **{**wkw, **kw}) for c in range(0, a.n, 500)]] for k in keys}
     monde("A_un_objet (un seul objet)", ["objet"] + corps, gen(778_000, nobj=(1, 1)), tgt, st, cfg, a, dev, log, t0)
