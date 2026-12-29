@@ -42,7 +42,7 @@ def lecteur(Z, Y, M, ntr, steps, dev, glob=False, extra=None):
 
 def monde(nom, names, w, tgt, st, cfg, a, dev, log, t0):
     T = int(cfg.get("T", 16)); d = cfg["d"]; P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; v = VIEW["0e"]; ix = torch.arange(nv, device=dev); n = len(w["X"]); k = len(names)
-    b = to_torch(to_np([w])); X = w["X"]; pts = {"objet": w["POS"][:, :, 0], "main": w["HAND"], "coude": w["ELBOW"]}
+    b = to_torch(to_np([w])); X = w["X"]; pts = {"objet": w["POS"][:, :, 0], "main": w["HAND"]}; pts.update({"coude": w["ELBOW"]} if "ELBOW" in w else {})
     Y = torch.from_numpy(np.nan_to_num(np.concatenate([pts[x] for x in names], -1))).float()                         # (n, T, 2k) dans [0, 1]
     M = torch.from_numpy(np.stack([np.isfinite(pts[x]).all(-1) & np.all((pts[x] > 0.02) & (pts[x] < 0.98), axis=-1) for x in names], -1))   # (n, T, k) : dans l'image
     Z, ZS, RAW, PX = [], [], [], []; ia = torch.arange(nv + 3 * T, device=dev); par_im = lambda z: torch.stack([z[:, nv + j * T:nv + (j + 1) * T] for j in range(3)], 2).flatten(2)[:, :, None]   # (B, T, 1, 3·…) ouïe | toucher | bras
@@ -104,9 +104,12 @@ def main():
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; av_phase0.T = int(cfg.get("T", 16)); T = av_phase0.T
     m = baby_from_cfg(cfg, dev); m.load_state_dict(ck["m"]); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); del m
     wkw = cfg.get("wkw", {}); log(f"QU'A APPRIS LE BÉBÉ « MON BRAS » ? {a.ckpt} (pas {ck['state']['it']}) | œil-cible gelé, VUE SEULE et TOUS LES SENS | monde : {wkw}")
-    gen = lambda seed, **kw: {k: np.concatenate([w[k] for w in ws]) for ws in [[gen_bras_stage(min(500, a.n - c), "0e", T, H, seed=seed + c // 500, **{**wkw, **kw}) for c in range(0, a.n, 500)]] for k in ("X", "A", "TOUCH", "PROP", "CMD", "POS", "HAND", "ELBOW")}
-    monde("A_un_objet (un seul objet)", ["objet", "main", "coude"], gen(778_000, nobj=(1, 1)), tgt, st, cfg, a, dev, log, t0)
-    monde("B_son_jeu (4–5 objets)", ["main", "coude"], gen(779_000), tgt, st, cfg, a, dev, log, t0)
+    br = bool(cfg.get("bras", 0)); av_phase0.BRAS = br          # 29 déc. 2026 : même lecture sur un bébé de l'ANCIEN monde (main qui flotte, pas de coude) pour comparer les deux yeux
+    if not br: wkw = {k: x for k, x in wkw.items() if k not in ("circ", "same_col")}
+    mk = gen_bras_stage if br else av_phase0.gen_world0; keys = ("X", "A", "TOUCH", "PROP", "CMD", "POS", "HAND") + (("ELBOW",) if br else ()); corps = ["main", "coude"] if br else ["main"]
+    gen = lambda seed, **kw: {k: np.concatenate([w[k] for w in ws]) for ws in [[mk(min(500, a.n - c), "0e", T, H, seed=seed + c // 500, **{**wkw, **kw}) for c in range(0, a.n, 500)]] for k in keys}
+    monde("A_un_objet (un seul objet)", ["objet"] + corps, gen(778_000, nobj=(1, 1)), tgt, st, cfg, a, dev, log, t0)
+    monde("B_son_jeu (son monde d'entraînement)", corps, gen(779_000), tgt, st, cfg, a, dev, log, t0)
     log(f"total {time.time() - t0:.0f}s")
 
 
