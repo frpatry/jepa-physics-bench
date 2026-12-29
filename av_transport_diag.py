@@ -28,6 +28,7 @@ def shift(x, d):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=3000); p.add_argument("--seed", type=int, default=91)
+    p.add_argument("--clock", type=int, default=0, help="1 = retire de chaque case sa part ENDROIT / MOMENT (moyenne sur toutes les scènes, par image et par case : l'horloge que le module apprend) avant de transporter, puis remet celle de t+k");
     p.add_argument("--t0", type=int, default=7); p.add_argument("--ks", type=str, default="1,2,4,8"); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -79,14 +80,16 @@ def main():
         return out
     log("\n(1) OBJET contre FOND — une case de cœur d'objet ressemble-t-elle plus à une case du MÊME objet qu'à une case de FOND ? (AUC, 0.50 = hasard)")
     log(f"   {'':>44s} | cœur–cœur : voisines  proches  loin | cœur–BORD : voisines  proches  loin")
-    for nm, S in ([("SON sens du groupe (co_proj, aucune sonde)", U)] if U is not None else []) + [("repère : cosinus de ses latents bruts", F.normalize(ZR[:, FR], dim=-1))]:
+    for nm, S in ([("SON sens du groupe (co_proj, aucune sonde)", U)] if U is not None else []) + [("repère : cosinus de ses latents bruts", F.normalize(ZR[:, FR], dim=-1)), ("latents SANS la part endroit / moment", F.normalize((ZR - ZR.mean(0, keepdim=True))[:, FR], dim=-1))]:
         r = pair_auc(S); log(f"   {nm:>44s} |             " + "  ".join(f"{x:7.2f}" for x in r[0]) + " |             " + "  ".join(f"{x:7.2f}" for x in r[1]))
 
     # ---------- (2) TRANSPORT : latents de t déplacés du vrai déplacement, comparés aux latents de t+k
     log(f"\n(2) TRANSPORT — ses vrais latents de l'image {a.t0} déplacés du VRAI déplacement de l'objet, contre recopier (écart moyen aux vrais latents de t+k,\n"
         f"    sur les cases que l'objet occupe à t ou à t+k, hors main ; « cible » = écart entre deux images quand RIEN ne bouge)")
-    t0 = a.t0; Z0 = ZR[:, t0].view(-1, nP, nP, d).permute(0, 3, 1, 2); M0 = FO[:, t0].view(-1, 1, nP, nP)
-    bgm = ((FO[:, t0] < 0.02) & (FH[:, t0] < 0.02)).float(); bgl = (ZR[:, t0] * bgm.unsqueeze(-1)).sum(1) / bgm.sum(1, keepdim=True).clamp_min(1)   # latent moyen du fond (n, d)
+    CK = ZR.mean(0) if a.clock else torch.zeros_like(ZR[0]); ZD = ZR - CK[None]   # (T, npf, d) part ENDROIT / MOMENT, commune à toutes les scènes (aucune étiquette)
+    if a.clock: log(f"    --clock 1 : part endroit / moment retirée avant transport (taille moyenne de cette part {float(CK.abs().mean()):.3f}, du reste {float(ZD.abs().mean()):.3f}) ; « copie » = recopier + horloge")
+    t0 = a.t0; Z0 = ZD[:, t0].view(-1, nP, nP, d).permute(0, 3, 1, 2); M0 = FO[:, t0].view(-1, 1, nP, nP)
+    bgm = ((FO[:, t0] < 0.02) & (FH[:, t0] < 0.02)).float(); bgl = (ZD[:, t0] * bgm.unsqueeze(-1)).sum(1) / bgm.sum(1, keepdim=True).clamp_min(1)   # latent moyen du fond (n, d)
     edges = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 99.0); names = ("< 0.5 px (immobile)", "0.5–1 px", "1–2 px", "2–4 px", "4–8 px", "> 8 px")
     log(f"   {'déplacement réel':>20s} | " + " | ".join(f"k={k} : n  copie → transport" for k in ks))
     rows = {nm: [] for nm in names}; tot = []
@@ -94,9 +97,9 @@ def main():
         D = (POS[:, t0 + k] - POS[:, t0]).float(); dn = D.norm(dim=-1); Dc = D / P_
         Mk = shift(M0, Dc); Zo = shift(Z0 * M0, Dc) / Mk.clamp_min(1e-3)
         base = torch.where(M0 > 0.02, bgl[:, :, None, None].expand(-1, -1, nP, nP), Z0)                      # fond recopié, cases quittées = fond moyen
-        pred = (Mk * Zo + (1 - Mk) * base).permute(0, 2, 3, 1).reshape(-1, npf, d); Zk = ZR[:, t0 + k]
+        pred = (Mk * Zo + (1 - Mk) * base).permute(0, 2, 3, 1).reshape(-1, npf, d) + CK[t0 + k]; Zk = ZR[:, t0 + k]
         ev = (((FO[:, t0] >= 0.1) | (FO[:, t0 + k] >= 0.1)) & (FH[:, t0] < 0.02) & (FH[:, t0 + k] < 0.02)).float()
-        e_t = ((pred - Zk).abs().mean(-1) * ev).sum(1) / ev.sum(1).clamp_min(1); e_c = ((ZR[:, t0] - Zk).abs().mean(-1) * ev).sum(1) / ev.sum(1).clamp_min(1); ok = ev.sum(1) > 0
+        e_t = ((pred - Zk).abs().mean(-1) * ev).sum(1) / ev.sum(1).clamp_min(1); e_c = ((ZD[:, t0] + CK[t0 + k] - Zk).abs().mean(-1) * ev).sum(1) / ev.sum(1).clamp_min(1); ok = ev.sum(1) > 0
         for j, nm in enumerate(names):
             s_ = ok & (dn >= edges[j]) & (dn < edges[j + 1]); rows[nm].append(f"{int(s_.sum()):5d}  {float(e_c[s_].mean()):.3f} → {float(e_t[s_].mean()):.3f}" if int(s_.sum()) >= 10 else f"{int(s_.sum()):5d}        —      ")
         mv = ok & (dn >= 1.0); tot.append((k, int(mv.sum()), float(e_c[mv].mean()), float(e_t[mv].mean()), float((e_t[mv] < e_c[mv]).float().mean())))
