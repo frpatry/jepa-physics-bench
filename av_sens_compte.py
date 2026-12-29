@@ -17,7 +17,9 @@ def lin(Xf, Y, m):   # lecteur des sens bruts (instrument) : régression sur tra
     Xf = Xf[m]; Y = Y[m]; n = len(Xf); h = n // 2; mu, sd = Xf[:h].mean(0), Xf[:h].std(0) + 1e-6; Z = (Xf - mu) / sd
     F = np.concatenate([Z, Z ** 2, (Z[:, :, None] * Z[:, None, :]).reshape(n, -1)[:, ::3], np.ones((n, 1))], 1)
     W = np.linalg.solve(F[:h].T @ F[:h] + 1.0 * np.eye(F.shape[1]), F[:h].T @ Y[:h]); return float(np.linalg.norm(F[h:] @ W - Y[h:], axis=1).mean() * H), float(np.linalg.norm(Y[h:] - Y[:h].mean(0), axis=1).mean() * H), n
-for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 8), ("BRAS (jeu libre, 4–5 objets)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3), 16)):
+def lin2(Fe, Y, m):  # lecteur des sens bruts (instrument) : régression sur [posture, zone touchée × posture] — exact si l'objet est à un endroit fixe du corps par zone
+    Fe, Y = Fe[m], Y[m]; h = len(Fe) // 2; W = np.linalg.solve(Fe[:h].T @ Fe[:h] + 1e-3 * np.eye(Fe.shape[1]), Fe[:h].T @ Y[:h]); return float(np.linalg.norm(Fe[h:] @ W - Y[h:], axis=1).mean() * H), len(Fe)
+for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 8), ("BRAS du 1er bébé (sens=1)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3), 16), ("BRAS, NOUVEAUX SENS (sens=2)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3, sens=2), 40)):
     t0 = time.time(); w = gen(f, **kw); n = len(w["X"]); POS, TCH, A, TS = w["POS"], w["TOUCH"], w["A"], w["TSRC"]
     dp = np.zeros(POS.shape[:3]); dp[:, 1:] = np.nan_to_num(np.linalg.norm(POS[:, 1:] - POS[:, :-1], axis=-1)) * H     # px par image, par objet
     mv = dp > 0.3; anymv = mv.any(-1); con = TS > 0; tot = np.nan_to_num(np.linalg.norm(POS[:, -1] - POS[:, 0], axis=-1)) * H
@@ -46,7 +48,22 @@ for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 
             d2 = ((Fe[i:i + 500, None] - Fe[None, :h]) ** 2).sum(-1); ii = np.argpartition(d2, k, 1)[:, :k]; out.append(np.linalg.norm(Y[:h][ii].mean(1) - Y[i:i + 500], axis=1))
         return float(np.concatenate(out).mean() * H)
     Pq = w["PROP"].reshape(-1, 4).astype(np.float64); Hd = w["HAND"].reshape(-1, 2).astype(np.float64)
-    print(f"  VOISINS : positions/angles sentis -> sa MAIN : {knn(Pq[:, :2], Hd, inv):.2f} px")
+    Pq = w["PROP"].reshape(-1, w["PROP"].shape[-1]).astype(np.float64); print(f"  VOISINS : positions/angles sentis (+ côté du corps si senti) -> sa MAIN : {knn(np.concatenate([Pq[:, :2], 10 * Pq[:, 4:]], 1), Hd, inv):.2f} px")
     if "BASE" in w:
         B = np.repeat(w["BASE"], T).astype(np.float64); print(f"     en lui DONNANT en plus le côté d'où vient le bras : {knn(np.concatenate([Pq[:, :2], 10 * B[:, None]], 1), Hd, inv):.2f} px | et en plus les longueurs du bras : {knn(np.concatenate([Pq[:, :2], 10 * B[:, None], 5 * np.repeat(w['LEN'], T, 0)], 1), Hd, inv):.2f} px")
         q0 = w["Q"][..., 0]; b = w["BASE"][:, None]; amb = ((b == 0) & ((q0 > -1.52) | (q0 < -1.62))) | ((b == 1) & (q0 < -0.05)) | ((b == 2) & (q0 > -3.09)); print(f"     angle d'épaule compatible avec DEUX côtés d'entrée du bras : {amb.mean():.0%} des images | longueur du bras (portée) : {w['LEN'].sum(1).min() * H:.1f} à {w['LEN'].sum(1).max() * H:.1f} px selon le film")
+    # LECTEUR À POSTURE (le même pour les trois mondes) : posture = position sentie (ancien) ou cos/sin des angles sentis (+ côté du corps si senti)
+    Pr = w["PROP"].reshape(-1, w["PROP"].shape[-1]).astype(np.float64)
+    if "BASE" in w: a0 = Pr[:, 0] * np.pi - np.pi; a1 = a0 + Pr[:, 1] * np.pi; K = np.stack([np.cos(a0), np.sin(a0), np.cos(a1), np.sin(a1)] + [Pr[:, j] for j in range(4, Pr.shape[1])], 1)
+    else: K = Pr[:, :2]
+    K1 = np.concatenate([np.ones((len(K), 1)), K], 1); zb = za.reshape(len(K), -1).astype(np.float64); Fz = np.concatenate([K1, (zb[:, :, None] * K1[:, None, :]).reshape(len(K), -1)], 1)
+    e, k = lin2(K1, Hd, inv); print(f"  LECTEUR À POSTURE : sens du bras -> sa MAIN : {e:.2f} px ({k} images)")
+    e, k = lin2(Fz, np.nan_to_num(obj).reshape(-1, 2).astype(np.float64), m_); print(f"  LECTEUR À POSTURE : sens du bras + toucher -> l'OBJET qu'il pousse : {e:.2f} px ({k} images) | zones de toucher : {zb.shape[1]}")
+    # même lecteur, mais seule la zone la PLUS APPUYÉE compte (la rémanence laisse des zones allumées après le contact), et détail selon ce qui touche
+    ap2 = (ap + 10 * ch).reshape(len(K), -1); z1 = np.zeros_like(zb); z1[np.arange(len(K)), ap2.argmax(1)] = (ap2.max(1) > 0); Fz1 = np.concatenate([K1, (z1[:, :, None] * K1[:, None, :]).reshape(len(K), -1)], 1)
+    Yo = np.nan_to_num(obj).reshape(-1, 2).astype(np.float64); e, k = lin2(Fz1, Yo, m_); print(f"  LECTEUR À POSTURE, zone la plus appuyée seule -> l'OBJET qu'il pousse : {e:.2f} px ({k} images)")
+    if "PART" in w:
+        pt = np.take_along_axis(w["PART"], idx[:, :, None], 2)[:, :, 0].ravel()
+        for nm_, v in (("bras", 1), ("avant-bras", 2), ("main", 3), ("objet qui bouge NON touché par lui à cette image", 0)):
+            mm = m_ & (pt == v)
+            if mm.sum() > 200: e, k = lin2(Fz1, Yo, mm); e2, _ = lin2(Fz, Yo, mm); print(f"     touché par {nm_} : {e:.2f} px (toutes zones {e2:.2f}) ({k} images)")
