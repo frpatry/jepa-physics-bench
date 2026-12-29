@@ -37,7 +37,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
     DANS L'IMAGE (bas : autour de −π/2, gauche : autour de 0, droite : autour de −π) : le sens du bras dit donc d'où vient le bras, même les yeux fermés.
     sens=2 (29 déc. 2026, décisions user après av_sens_compte : « les sens ne disent plus OÙ ») : (1) TOUCHER PRÉCIS — 20 zones × (choc, appui) : main (4), puis
     avant-bras et bras découpés chacun en 4 tronçons × 2 côtés ; (2) UN SEUL CORPS — longueurs du bras et taille de la main FIXES, les mêmes dans tous les films et à
-    toutes les étapes (hand et reach ignorés ; plus de bras « grand au début ») ; (3) SENS DU BRAS sans ambiguïté — PROP a 6 valeurs : les 4 d'avant + où est son corps
+    toutes les étapes (reach ignoré, aucun tirage par film ; la main et l'épaisseur du bras suivent le MILIEU de la plage hand de l'étape : vus plus gros au début, sentis pareil) ; (3) SENS DU BRAS sans ambiguïté — PROP a 6 valeurs : les 4 d'avant + où est son corps
     par rapport à ce qu'il regarde (direction centre de l'image -> épaule, constante dans le film). sens=1 = le monde du premier bébé au bras, inchangé.
     within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou)."""
     rng = np.random.default_rng(seed); K = max(6, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
@@ -54,7 +54,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
         rot = (lambda v: np.array([v[0], v[1]])) if base == 0 else (lambda v: np.array([-v[1], v[0]])) if base == 1 else (lambda v: np.array([v[1], -v[0]]))
         S = 0.5 + rot(d0); SHO[i] = S; qc0 = (-math.pi / 2, 0.0, -math.pi)[base]; q1lo, q1hi = qc0 + Q1_LIM[0] + math.pi / 2, qc0 + Q1_LIM[1] + math.pi / 2
         Rh = float(rng.uniform(*hand)); RH[i] = Rh; hw = 0.5 * 0.85 * Rh; Lr = float(rng.uniform(*reach)); L1 = Lr * float(rng.uniform(0.47, 0.53)); L2 = Lr - L1; LEN[i] = (L1, L2)
-        if sens == 2: Rh = 0.07; RH[i] = Rh; hw = 0.5 * 0.85 * Rh; Lr = 0.8; L1 = 0.4; L2 = 0.4; LEN[i] = (L1, L2)      # un seul corps (mêmes tirages au hasard qu'avant)
+        if sens == 2: Rh = 0.5 * (hand[0] + hand[1]); RH[i] = Rh; hw = 0.5 * 0.85 * Rh; Lr = 0.8; L1 = 0.4; L2 = 0.4; LEN[i] = (L1, L2)   # un seul corps PAR ÉTAPE (aucun tirage par film) : mêmes longueurs partout ; main et bras VUS plus gros au début (milieu de la plage de l'étape : 0,18 → 0,07, décision user du 29 déc. : comme l'ancien bébé, « de près on voit plus gros »), la SENSATION ne change pas (angles, zones en fractions du bras, secteurs de la main)
         corps = rot(d0) / float(np.linalg.norm(d0))
         side = float(rng.choice([-1.0, 1.0])); SIDE[i] = side; q2lo, q2hi = (Q2_LIM[0], Q2_LIM[1]) if side > 0 else (-Q2_LIM[1], -Q2_LIM[0])
         r1 = np.arange(hw, L1, 1.5 * hw); r2 = np.arange(0.0, max(L2 - Rh, 1e-3), 1.5 * hw)                 # files de disques : bras, avant-bras ; puis la main
