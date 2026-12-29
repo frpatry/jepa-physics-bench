@@ -31,7 +31,7 @@ NT = 16                                                # toucher : 8 zones × (c
 
 
 def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), reach=(0.7, 0.9), hand=(0.07, 0.07), echo=0.5, damp=0.5, calm=0.3, lent=0.25,
-             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False, sides=(0.5, 0.25, 0.25), sens=1):
+             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False, sides=(0.5, 0.25, 0.25), sens=1, tron=4, nmain=4):
     """mobile : un MOBILE hors de portée relié au geste RÉEL de la main par un ruban invisible (comme l'étape 0c d'av_world0 : relié / autonome / coupé en route).
     sides : parts des films où le bras entre par le BAS, par la GAUCHE, par la DROITE de l'image (décision user du 25 déc. 2026). L'angle de l'épaule est mesuré
     DANS L'IMAGE (bas : autour de −π/2, gauche : autour de 0, droite : autour de −π) : le sens du bras dit donc d'où vient le bras, même les yeux fermés.
@@ -41,7 +41,7 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
     par rapport à ce qu'il regarde (direction centre de l'image -> épaule, constante dans le film). sens=1 = le monde du premier bébé au bras, inchangé.
     within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou)."""
     rng = np.random.default_rng(seed); K = max(6, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
-    X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32); nt = 40 if sens == 2 else NT; TOUCH = np.zeros((n, T, nt), np.float32); PROP = np.zeros((n, T, 6 if sens == 2 else 4), np.float32)
+    X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32); nt = 2 * (nmain + 4 * tron) if sens == 2 else NT; TOUCH = np.zeros((n, T, nt), np.float32); PROP = np.zeros((n, T, 6 if sens == 2 else 4), np.float32)
     CMD = np.zeros((n, T, 2), np.float32); HAND = np.zeros((n, T, 2), np.float32); ELBOW = np.zeros((n, T, 2), np.float32); Q = np.zeros((n, T, 2), np.float32); RH = np.zeros(n, np.float32)
     POS = np.full((n, T, K, 2), np.nan, np.float32); ANG = np.full((n, T, K), np.nan, np.float32); SHAPE = -np.ones((n, K), np.int64); NOBJ = np.zeros(n, np.int64)
     IMP = np.zeros((n, T), bool); TSRC = np.zeros((n, T), np.int8); PART = np.zeros((n, T, K), np.int8); INVIEW = np.zeros((n, T), bool); LEN = np.zeros((n, 2), np.float32)
@@ -138,8 +138,10 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
                     u1, u12, _, _ = geom(qn)
                     if DPART[j] == 2:
                         a_, b_ = float(nv @ u12), float(-nv[0] * u12[1] + nv[1] * u12[0]); z = (0 if a_ > 0 else 1) if abs(a_) >= abs(b_) else (2 if b_ > 0 else 3)
-                    elif sens == 2 and DPART[j] == 1: z = 4 + 2 * min(3, int(4 * DR[j] / max(L2 - Rh, 1e-3))) + (0 if (-nv[0] * u12[1] + nv[1] * u12[0]) > 0 else 1)   # 4 tronçons × 2 côtés
-                    elif sens == 2: z = 12 + 2 * min(3, int(4 * DR[j] / L1)) + (0 if (-nv[0] * u1[1] + nv[1] * u1[0]) > 0 else 1)
+                    if sens == 2 and DPART[j] == 2 and nmain != 4: z = int(((math.atan2(b_, a_) + math.pi / nmain) % (2 * math.pi)) / (2 * math.pi / nmain)) % nmain   # main en nmain secteurs (essai)
+                    elif DPART[j] == 2: pass
+                    elif sens == 2 and DPART[j] == 1: z = nmain + 2 * min(tron - 1, int(tron * DR[j] / max(L2 - Rh, 1e-3))) + (0 if (-nv[0] * u12[1] + nv[1] * u12[0]) > 0 else 1)   # 4 tronçons × 2 côtés
+                    elif sens == 2: z = nmain + 2 * tron + 2 * min(tron - 1, int(tron * DR[j] / L1)) + (0 if (-nv[0] * u1[1] + nv[1] * u1[0]) > 0 else 1)
                     elif DPART[j] == 1: z = 4 if (-nv[0] * u12[1] + nv[1] * u12[0]) > 0 else 5
                     else: z = 6 if (-nv[0] * u1[1] + nv[1] * u1[0]) > 0 else 7
                     TOUCH[i, t, 2 * z] += J; TOUCH[i, t, 2 * z + 1] = max(TOUCH[i, t, 2 * z + 1], w_)
@@ -190,7 +192,7 @@ STAGES_B = {"0a": dict(hand=(0.16, 0.20), reach=(0.8, 1.0), nobj=(0, 0)),       
             "0c": dict(hand=(0.10, 0.13), reach=(0.62, 0.68), nobj=(0, 0), mobile=True),       # CONTINGENCE : un mobile hors de portée relié au geste
             "0d": dict(hand=(0.08, 0.11), reach=(0.95, 1.0), nobj=(1, 2), within=True),        # JE TOUCHE : 1–2 objets à portée, au repos
             "0e": dict(hand=(0.07, 0.07), reach=(0.7, 0.9), nobj=(4, 5))}                      # JE JOUE : jeu libre, 4–5 objets (décision user)
-PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum", "sides", "sens")
+PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum", "sides", "sens", "tron", "nmain")
 
 
 def gen_bras_stage(n, stage="0e", T=16, H=32, seed=0, **kw):

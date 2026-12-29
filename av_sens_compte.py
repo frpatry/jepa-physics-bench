@@ -19,7 +19,7 @@ def lin(Xf, Y, m):   # lecteur des sens bruts (instrument) : régression sur tra
     W = np.linalg.solve(F[:h].T @ F[:h] + 1.0 * np.eye(F.shape[1]), F[:h].T @ Y[:h]); return float(np.linalg.norm(F[h:] @ W - Y[h:], axis=1).mean() * H), float(np.linalg.norm(Y[h:] - Y[:h].mean(0), axis=1).mean() * H), n
 def lin2(Fe, Y, m):  # lecteur des sens bruts (instrument) : régression sur [posture, zone touchée × posture] — exact si l'objet est à un endroit fixe du corps par zone
     Fe, Y = Fe[m], Y[m]; h = len(Fe) // 2; W = np.linalg.solve(Fe[:h].T @ Fe[:h] + 1e-3 * np.eye(Fe.shape[1]), Fe[:h].T @ Y[:h]); return float(np.linalg.norm(Fe[h:] @ W - Y[h:], axis=1).mean() * H), len(Fe)
-for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 8), ("BRAS du 1er bébé (sens=1)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3), 16), ("BRAS, NOUVEAUX SENS (sens=2)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3, sens=2), 40)):
+for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 8), ("BRAS du 1er bébé (sens=1)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3), 16), ("BRAS, NOUVEAUX SENS (sens=2)", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3, sens=2), 40)) if len(sys.argv) < 3 else [(f"BRAS sens=2, {tr} tronçons par segment", gen_bras_stage, dict(echo=0.5, damp=0.5, calm=0.3, sens=2, tron=tr), 2 * (4 + 4 * tr)) for tr in (int(x) for x in sys.argv[2].split(","))]:
     t0 = time.time(); w = gen(f, **kw); n = len(w["X"]); POS, TCH, A, TS = w["POS"], w["TOUCH"], w["A"], w["TSRC"]
     dp = np.zeros(POS.shape[:3]); dp[:, 1:] = np.nan_to_num(np.linalg.norm(POS[:, 1:] - POS[:, :-1], axis=-1)) * H     # px par image, par objet
     mv = dp > 0.3; anymv = mv.any(-1); con = TS > 0; tot = np.nan_to_num(np.linalg.norm(POS[:, -1] - POS[:, 0], axis=-1)) * H
@@ -67,3 +67,12 @@ for nm, f, kw, nt in (("ANCIEN monde (main, jeu de poussée)", gen_world0, OLD, 
         for nm_, v in (("bras", 1), ("avant-bras", 2), ("main", 3), ("objet qui bouge NON touché par lui à cette image", 0)):
             mm = m_ & (pt == v)
             if mm.sum() > 200: e, k = lin2(Fz1, Yo, mm); e2, _ = lin2(Fz, Yo, mm); print(f"     touché par {nm_} : {e:.2f} px (toutes zones {e2:.2f}) ({k} images)")
+    # LECTEUR MIEUX NOURRI (29 déc.) : appris sur TOUTES les images de contact (moitié), lu sur l'autre moitié, détail par partie ; zone « touchée MAINTENANT » = appui plus fort
+    # que la simple rémanence de l'image d'avant (lisible dans le flux du toucher), pour ne pas confondre avec un contact qui s'éteint
+    prev = np.concatenate([np.zeros_like(ap[:, :1]), ap[:, :-1]], 1); now = ((ap > 0.5 * prev + 1e-4) | (ch > 0.5 * np.concatenate([np.zeros_like(ch[:, :1]), ch[:, :-1]], 1) + 1e-4)).reshape(len(K), -1).astype(np.float64)
+    Fn = np.concatenate([K1, (now[:, :, None] * K1[:, None, :]).reshape(len(K), -1)], 1); ii = np.where(m_)[0]; h = len(ii) // 2; tr_, te_ = ii[:h], ii[h:]
+    for lam in (1e-3, 1.0):
+        W = np.linalg.solve(Fn[tr_].T @ Fn[tr_] + lam * np.eye(Fn.shape[1]), Fn[tr_].T @ Yo[tr_]); er = np.linalg.norm(Fn[te_] @ W - Yo[te_], axis=1) * H
+        line = f"  LECTEUR MIEUX NOURRI (zones touchées maintenant, {h} images d'apprentissage, lissage {lam}) -> OBJET poussé : {er.mean():.2f} px"
+        if "PART" in w: line += " | " + ", ".join(f"{nm_} {er[pt[te_] == v].mean():.2f}" for nm_, v in (("bras", 1), ("avant-bras", 2), ("main", 3)))
+        print(line)
