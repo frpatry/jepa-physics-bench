@@ -32,6 +32,7 @@ def main():
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
     m = baby_from_cfg(cfg, dev); m.load_state_dict(ck["m"]); m.eval(); tgt = copy.deepcopy(m.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
+    br = int(cfg.get("bras", 0)); av_phase0.BRAS = bool(br)   # MONDE DU BRAS (28 déc. 2026) : jamais mesuré sur l'œil local ; instruments tirés de l'image SANS le bras (XNH)
     P_ = cfg["P"]; nP = H // P_; npf = nP * nP; nv = T * npf; md, fr = layout(nv, npf); v = VIEW["0e"]; ix = torch.arange(nv, device=dev); ks = [int(x) for x in a.ks.split(",")]
     wkw = {**cfg.get("wkw", {}), "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "nohand": False}; wkw.pop("circ", None); wkw.pop("same_col", None)
     FR = [a.t0, 11, 15]; id_ = lambda msk: torch.from_numpy(np.where(msk)[0]).to(dev); gat = lambda tok, i_: torch.gather(tok, 1, i_.unsqueeze(-1).expand(-1, -1, tok.size(-1)))
@@ -39,9 +40,15 @@ def main():
     ZR, U, FO, FH, POS = [], [], [], [], []
     with torch.no_grad():
         for c0 in range(0, a.n, 250):
-            w0 = gen_world0(min(250, a.n - c0), "0e", T, H, seed=a.seed * 1000 + c0 // 250, nobj=(1, 1), masks=True, **wkw); MK = w0["MASK"]; nc = len(MK)
-            fc = (MK.reshape(nc, T, MK.shape[2], nP, P_, nP, P_).mean((4, 6)) / 255).reshape(nc, T, MK.shape[2], npf)
-            FO.append(fc[:, :, 0].astype(np.float32)); FH.append(fc[:, :, -1].astype(np.float32)); POS.append(w0["POS"][:, :, 0] * H); w = to_np([w0]); del w0, MK
+            if br:                                # objet = pixels allumés de l'image sans le bras ; « main » = TOUT le bras (pixels où l'image diffère de l'image sans le bras) : ces cases sont exclues de la mesure
+                from av_bras0 import gen_bras_stage
+                w0 = gen_bras_stage(min(250, a.n - c0), "0e", T, H, seed=a.seed * 1000 + c0 // 250, **{**wkw, "nobj": (1, 1), "nohand": True}); nc = len(w0["X"])
+                cas = lambda M_: M_.astype(np.float32).reshape(nc, T, nP, P_, nP, P_).mean((3, 5)).reshape(nc, T, npf)
+                FO.append(cas(w0["XNH"].max(-1) > 0.05)); FH.append(cas(np.abs(w0["X"] - w0["XNH"]).max(-1) > 0.05)); POS.append(np.nan_to_num(w0["POS"][:, :, 0]) * H); w = to_np([w0]); del w0
+            else:
+                w0 = gen_world0(min(250, a.n - c0), "0e", T, H, seed=a.seed * 1000 + c0 // 250, nobj=(1, 1), masks=True, **wkw); MK = w0["MASK"]; nc = len(MK)
+                fc = (MK.reshape(nc, T, MK.shape[2], nP, P_, nP, P_).mean((4, 6)) / 255).reshape(nc, T, MK.shape[2], npf)
+                FO.append(fc[:, :, 0].astype(np.float32)); FH.append(fc[:, :, -1].astype(np.float32)); POS.append(w0["POS"][:, :, 0] * H); w = to_np([w0]); del w0, MK
             for i in range(0, nc, 32):
                 b = to_torch(w, slice(i, i + 32)); B = len(b["X"]); tok, _ = to_tok0(b, st, v, P_, dev)
                 ZR.append(F.layer_norm(tgt(tok[:, :nv], ix.expand(B, -1)).float(), (d,)).view(B, T, npf, d).half().cpu())
@@ -52,7 +59,7 @@ def main():
                         us.append(F.normalize(m.co_proj(F.layer_norm(zc, (d,))), dim=-1).half().cpu())
                     U.append(torch.stack(us, 1))
     ZR = torch.cat(ZR).float(); FO, FH, POS = (torch.from_numpy(np.concatenate(x)) for x in (FO, FH, POS)); U = torch.cat(U).float() if U else None
-    log(f"   données : {time.time() - t_:.0f}s | cases de cœur d'objet par image {float((FO >= 0.5).float().sum(-1).mean()):.1f}, de bord {float(((FO >= 0.1) & (FO < 0.5)).float().sum(-1).mean()):.1f}")
+    log(f"   données : {time.time() - t_:.0f}s | cases de cœur d'objet par image {float((FO >= 0.5).float().sum(-1).mean()):.1f}, de bord {float(((FO >= 0.1) & (FO < 0.5)).float().sum(-1).mean()):.1f}, de bras / main {float((FH >= 0.1).float().sum(-1).mean()):.1f}, de FOND {float(((FO < 0.02) & (FH < 0.02)).float().sum(-1).mean()):.1f} sur {npf}")
 
     # ---------- (1) OBJET contre FOND : paires (case de cœur, autre case de la même image)
     iu, ju = np.triu_indices(npf, 1); iu, ju = torch.from_numpy(np.concatenate([iu, ju])), torch.from_numpy(np.concatenate([ju, iu]))   # paires ordonnées (i = cœur)
