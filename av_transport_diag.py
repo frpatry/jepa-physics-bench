@@ -29,6 +29,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True); p.add_argument("--n", type=int, default=3000); p.add_argument("--seed", type=int, default=91)
     p.add_argument("--clock", type=int, default=0, help="1 = retire de chaque case sa part ENDROIT / MOMENT (moyenne sur toutes les scènes, par image et par case : l'horloge que le module apprend) avant de transporter, puis remet celle de t+k");
+    p.add_argument("--grain", type=int, default=0, help="1 = déplacer des CASES ENTIÈRES (toute case couverte à ≥ 10 % par l'objet part avec tout son contenu, comme les grains du module) au lieu de pondérer par la part couverte : sans déplacement, le transport redonne alors exactement la copie");
     p.add_argument("--t0", type=int, default=7); p.add_argument("--ks", type=str, default="1,2,4,8"); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True)
     ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
@@ -89,6 +90,7 @@ def main():
     CK = ZR.mean(0) if a.clock else torch.zeros_like(ZR[0]); ZD = ZR - CK[None]   # (T, npf, d) part ENDROIT / MOMENT, commune à toutes les scènes (aucune étiquette)
     if a.clock: log(f"    --clock 1 : part endroit / moment retirée avant transport (taille moyenne de cette part {float(CK.abs().mean()):.3f}, du reste {float(ZD.abs().mean()):.3f}) ; « copie » = recopier + horloge")
     t0 = a.t0; Z0 = ZD[:, t0].view(-1, nP, nP, d).permute(0, 3, 1, 2); M0 = FO[:, t0].view(-1, 1, nP, nP)
+    if a.grain: M0 = (M0 >= 0.1).float()
     bgm = ((FO[:, t0] < 0.02) & (FH[:, t0] < 0.02)).float(); bgl = (ZD[:, t0] * bgm.unsqueeze(-1)).sum(1) / bgm.sum(1, keepdim=True).clamp_min(1)   # latent moyen du fond (n, d)
     edges = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 99.0); names = ("< 0.5 px (immobile)", "0.5–1 px", "1–2 px", "2–4 px", "4–8 px", "> 8 px")
     log(f"   {'déplacement réel':>20s} | " + " | ".join(f"k={k} : n  copie → transport" for k in ks))
