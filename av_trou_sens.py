@@ -72,6 +72,22 @@ def _soi_joue(job):
     return out, np.array(rel, np.float32)
 
 
+def lecteur_nl(X, Y, dev, steps=3000):
+    """LECTEUR NON LINÉAIRE (instrument, 31 déc. 2026) : latent du sens du bras -> position de la main. Au bras, la main dépend des angles (et du côté d'où
+    vient le bras) de façon courbe : la sonde linéaire lisait la main à 6,35 px, donc le bulletin de la main était illisible. Même usage que ridge."""
+    torch.manual_seed(1); mu, sd = X.mean(0), X.std(0).clamp_min(1e-6); ym, ys = Y.mean(0), Y.std(0).clamp_min(1e-6)
+    net = torch.nn.Sequential(torch.nn.Linear(X.size(1), 256), torch.nn.GELU(), torch.nn.Linear(256, 256), torch.nn.GELU(), torch.nn.Linear(256, Y.size(1))).to(dev)
+    Xd, Yd = ((X - mu) / sd).float().to(dev), ((Y - ym) / ys).float().to(dev); opt = torch.optim.AdamW(net.parameters(), 1e-3, weight_decay=1e-4)
+    sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps)
+    with torch.enable_grad():
+        for _ in range(steps):
+            ix = torch.randint(len(Xd), (512,), device=dev); loss = F.smooth_l1_loss(net(Xd[ix]), Yd[ix]); opt.zero_grad(); loss.backward(); opt.step(); sch.step()
+    net.eval()
+    def f(Q):
+        with torch.no_grad(): return torch.cat([net(((q - mu) / sd).float().to(dev)).float().cpu() for q in Q.float().cpu().split(8192)]) * ys + ym
+    return f
+
+
 def auc(s, y):
     if y.all() or not y.any(): return float("nan")
     r = s.argsort().argsort() + 1; n1 = int(y.sum()); n0 = len(y) - n1; return float((r[y].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
@@ -140,7 +156,7 @@ def main():
             with torch.no_grad(), ac(): tok, _ = to_tok0({k_: x[i:i + 50] for k_, x in b.items()}, st, v, P_, dev); z = F.layer_norm(tgt(tok, allN.expand(len(tok), -1)).float(), (d,))
             Xa.append(z[:, arm].flatten(0, 1).cpu()); Ya.append(torch.from_numpy((w0["HAND"][i:i + 50] * H).reshape(-1, 2)).float()); Xt.append(z[:, tch].flatten(0, 1).cpu()); Yt.append(torch.from_numpy(ct[i:i + 50].reshape(-1, 1)).float())
             for f_ in (3, 7, 11): Xo.append(z[:, VI[f_]].half().cpu()); Yo.append(torch.from_numpy(w0["POS"][i:i + 50, f_, 0] * H).float())   # vraies cases d'une image -> position de l'objet
-    Xa, Ya, Xt, Yt = torch.cat(Xa), torch.cat(Ya), torch.cat(Xt), torch.cat(Yt); cut = len(Xa) * 4 // 5; fh = ridge(Xa[:cut], Ya[:cut]); ft = ridge(Xt[:cut], Yt[:cut])
+    Xa, Ya, Xt, Yt = torch.cat(Xa), torch.cat(Ya), torch.cat(Xt), torch.cat(Yt); cut = len(Xa) * 4 // 5; fh = lecteur_nl(Xa[:cut], Ya[:cut], dev) if bras else ridge(Xa[:cut], Ya[:cut]); ft = ridge(Xt[:cut], Yt[:cut])
     Xo, Yo = torch.cat(Xo), torch.cat(Yo); ko = torch.isfinite(Yo).all(-1); Xo, Yo = Xo[ko], Yo[ko]; cuo = len(Xo) * 4 // 5; fo = cell_fit(Xo[:cuo], Yo[:cuo], d, npf, dev)
     log(f"lecteur d'objet (instrument) sur de vraies cases jamais vues : {float((fo(Xo[cuo:]) - Yo[cuo:]).norm(dim=-1).mean()):.2f} px")
     HD = np.concatenate([x[1] for x in EV]); OB = np.concatenate([x[2] for x in EV]); CT = np.concatenate([x[3] for x in EV]); nrm = lambda q: np.linalg.norm(q, axis=-1)
