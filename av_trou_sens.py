@@ -18,8 +18,8 @@ vécu ; aucune étiquette, aucune imitation, rien n'est trié). La part de ses e
 import argparse, copy, math, os, time, multiprocessing as mp
 import numpy as np, torch, torch.nn.functional as F
 import av_phase0
-from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H
-from av_world0 import gen_world0, VIEW
+from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H, gen_world0   # gen_world0 d'av_phase0 : aiguille vers le monde du BRAS si le bébé en vient
+from av_world0 import VIEW
 from av_resume import ridge
 from av_resume_fin import cell_fit
 from av_trou_train import wrap
@@ -86,9 +86,14 @@ def main():
     p.add_argument("--soi", type=float, default=0.0, help="SES PROPRES ESSAIS : part visée (à la fin) des pas d'entraînement faits sur des films de ses essais ; 0 = éteint (comme avant)"); p.add_argument("--soi0", type=float, default=0.2, help="part de ses essais au tout début"); p.add_argument("--soi_ramp", type=int, default=150000, help="nombre de pas pour passer de --soi0 à --soi et du gros tremblement au petit")
     p.add_argument("--soi_bruit", type=float, default=0.05, help="tremblement du corps au début (par geste, en unités : 0.05 = 1,6 px ; geste maximal 0.1)"); p.add_argument("--soi_bruit1", type=float, default=0.006, help="tremblement à la fin"); p.add_argument("--soi_n", type=int, default=256, help="essais par lot"); p.add_argument("--soi_reuse", type=int, default=2, help="passages sur un lot de ses essais"); p.add_argument("--soi_workers", type=int, default=0, help="ouvriers pour ses essais (0 = un tiers de --workers)")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
+    ck = torch.load(a.ckpt, map_location="cpu", weights_only=False); bras = int(ck["cfg"].get("bras", 0))   # lu AVANT de créer les ouvriers : ils doivent fabriquer le monde du bébé
+    if bras:                                                         # 31 déc. 2026 : bébé au BRAS -> films du monde du bras (jeu libre, 4–5 objets), mêmes devinettes ; XNH = l'image SANS son bras ni sa main
+        av_phase0.BRAS = True
+        if bras == 2: av_phase0.BRAS_KW.update(sens=2, nmain=16)
+        assert a.soi <= 0 and not a.mesure_monde and a.contour <= 0 and a.chain <= 0 and a.repos <= 0, "bébé au bras : ses propres essais, mondes de mesure modifiés et films scriptés ne sont pas portés"
     pool = mp.get_context("fork").Pool(a.workers)                 # les ouvriers qui fabriquent les films, créés AVANT de toucher au GPU
     pool2 = mp.get_context("fork").Pool(a.soi_workers or max(2, a.workers // 3)) if a.soi > 0 else None   # ouvriers de SES essais (file à part : pas d'attente derrière les films du babillage)
-    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
+    cfg, st = ck["cfg"], {k_: (x.to(dev) if torch.is_tensor(x) else x) for k_, x in ck["norm"].items()}; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
     for q in list(baby.parameters()) + list(tgt.parameters()): q.requires_grad_(False)
     P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); allN = torch.arange(N, device=dev)
@@ -109,6 +114,7 @@ def main():
     sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * (a.lr_floor + (1 - a.lr_floor) * 0.5 * (1 + math.cos(math.pi * min(i, a.sched_steps or a.steps) / (a.sched_steps or a.steps)))))
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     log(f"paramètres qui apprennent : imagination {sum(q.numel() for q in pred.parameters() if q.requires_grad) / 1e6:.2f} M")
+    if bras: log(f"MONDE DU BRAS (--bras {bras}) : films d'entraînement = le jeu libre du bébé (4–5 objets), films de mesure à UN objet ; image de fin SANS son bras ni sa main ; gestes = angles")
     log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main ; variante B {a.share_b:.0%} ; films sans contact {a.calme:.0%} ; yeux fermés {a.ferme:.0%} ; deux temps entraînés {a.deux:.0%} ; monde {wkw}")
 
     def toks(bb):                                                    # jetons du film vécu, jetons du même film SANS sa main (vue), gestes
