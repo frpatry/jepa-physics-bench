@@ -8,16 +8,21 @@ début = images 0..3, fin = image 15 sans main), on remplit son bras de trois fa
 import argparse, copy, time
 import numpy as np, torch, torch.nn.functional as F
 import av_phase0
-from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H
-from av_world0 import gen_world0, VIEW
+from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H, gen_world0
+from av_world0 import VIEW
 from av_resume import ridge
 from av_trou_train import wrap
+from av_trou_sens import lecteur_nl
 
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--lots", type=int, default=8); p.add_argument("--var", default="A", help="A : début = images 0..3 avec sa main ; B : début = 1 image SANS sa main + ses sens"); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
-    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; T = int(cfg.get("T", 16)); d = cfg["d"]
+    ck = torch.load(a.ckpt, map_location=dev, weights_only=False); cfg, st = ck["cfg"], ck["norm"]; bras = int(cfg.get("bras", 0))
+    if bras:                                                         # 31 déc. 2026 : bébé au BRAS -> films de mesure du monde du bras (un objet), XNH = image sans son bras ni sa main, lecteur non linéaire de la main
+        av_phase0.BRAS = True
+        if bras == 2: av_phase0.BRAS_KW.update(sens=2, nmain=16)
+    T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
     pk = torch.load(a.pred, map_location=dev, weights_only=False); pred = wrap(baby.pred, d).to(dev); pred.load_state_dict(pk["pred"]); pred.eval()
     P_ = cfg["P"]; npf = (H // P_) ** 2; nv = T * npf; v = VIEW["0e"]; md, fr = layout(nv, npf); md, fr = np.asarray(md), np.asarray(fr); N = len(md); arm = nv + 2 * T + np.arange(T); t0, e = (3 if a.var == "A" else 0), T - 1; V0 = torch.from_numpy(np.where((md == 0) & (fr == 0))[0]).to(dev)
@@ -41,7 +46,7 @@ def main():
                 POS[nm].append(pr.float().cpu())
         if test: HD.append(w0["HAND"] * H); OB.append(w0["POS"][:, :, 0] * H)
         log(f"   lot {c0 + 1}/{a.lots} | {time.time() - t_:.0f}s")
-    Xa, Ya = torch.cat(Xa), torch.cat(Ya); fh = ridge(Xa, Ya); HD, OB = np.concatenate(HD), np.concatenate(OB); nrm = lambda q: np.linalg.norm(q, axis=-1)
+    Xa, Ya = torch.cat(Xa), torch.cat(Ya); cut = len(Xa) * 4 // 5; fh = lecteur_nl(Xa[:cut], Ya[:cut], dev) if bras else ridge(Xa, Ya); log(f"   lecteur de la main (instrument) sur de vrais latents jamais vus : {(fh(Xa[cut:]) - Ya[cut:]).norm(dim=-1).mean():.2f} px"); HD, OB = np.concatenate(HD), np.concatenate(OB); nrm = lambda q: np.linalg.norm(q, axis=-1)
     dob = OB[:, e] - OB[:, t0]; mv = nrm(dob) > 2; du = dob / (nrm(dob)[:, None] + 1e-9); hd = HD[:, t0 + 1:]; ob = OB[:, t0 + 1:]
     def side(q):                                                     # main la plus proche de l'objet : de quel côté ? (+1 = derrière, là d'où il faut pousser)
         k = nrm(q - ob).argmin(1); r_ = np.arange(len(q)); rel = ob[r_, k] - q[r_, k]; return ((rel / (nrm(rel)[:, None] + 1e-9)) * du).sum(-1)
