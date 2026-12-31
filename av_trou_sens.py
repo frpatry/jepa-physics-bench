@@ -179,6 +179,27 @@ def main():
                 log(f"      {gn}, {int(m.sum())} films : erreur sur la main {nrm(pos - hd)[m].mean():.2f} px (recopier {nrm(h0 - hd)[m].mean():.2f}) | plus petite distance main–objet : vraie {app(hd)[m].mean():.1f} px, remplie {app(pos)[m].mean():.1f}, recopier {app(np.repeat(h0, hd.shape[1], 1))[m].mean():.1f}"
                     f" | trajet de la main : direction {np.nanmean(cos[m]):+.2f}, ampleur {nrm(dp)[m].mean() / max(nrm(dt)[m].mean(), 1e-6):.0%}"
                     f" | contact : senti dans {ct[m].any(1).mean():.0%} des films, annoncé dans {(tc[m] > 0.5).any(1).mean():.0%} ; bon moment (accord image par image) {auc(tc[m].ravel(), ct[m].ravel()):.2f}")
+        # LE CÔTÉ ET L'IMAGE DE FIN (31 déc. 2026, demande user : juger sur le côté) : films où l'objet a bougé, bras rempli avec la VRAIE image de fin / SANS / celle d'un AUTRE film.
+        # côté = au moment où la main remplie est le plus près de l'objet, est-elle à l'opposé du déplacement de l'objet (+1 = pile derrière) ; « de côté » = films où, au début, la main n'était PAS déjà derrière l'objet (le début ne dit pas le côté).
+        for nm, t0 in (("A", 3), ("B", 0)):
+            e = T - 1; ob = OB[:, t0 + 1:]; hd = HD[:, t0 + 1:]; dv = OB[:, e] - OB[:, t0]; du = dv / (nrm(dv)[:, None] + 1e-9); mv = nrm(dv) > 2; r0 = OB[:, t0] - HD[:, t0]; dc = mv & (((r0 / (nrm(r0)[:, None] + 1e-9)) * du).sum(-1) < 0.5)
+            def side(q): k = nrm(q - ob).argmin(1); r_ = np.arange(len(q)); rel = ob[r_, k] - q[r_, k]; return ((rel / (nrm(rel)[:, None] + 1e-9)) * du).sum(-1)
+            Q = {}
+            for mode, mn in enumerate(("vraie image de fin", "SANS image de fin", "image d'un AUTRE film")):
+                pos = []
+                for b, _, _, _ in EV:
+                    for i in range(0, 250, 50):
+                        with torch.no_grad():
+                            tok, tokn, cmd = toks({k_: x[i:i + 50] for k_, x in b.items()}); B = len(tok); tm = mix(tok, tokn, [0] if t0 == 0 else [])
+                            if mode != 1: tm[:, VI[e]] = (tokn.roll(1, 0) if mode == 2 else tokn)[:, VI[e]]
+                            ti0 = np.where((md != 0) & (fr > t0) & (fr <= e))[0]; ci = torch.from_numpy(np.where((fr <= t0) | (((md == 0) & (fr == e)) if mode != 1 else False))[0]).to(dev).expand(B, -1); ti = torch.from_numpy(ti0).to(dev).expand(B, -1)
+                            c3 = torch.cat([cmd, torch.zeros_like(cmd[..., :1])], -1); c3[:, t0 + 1:, :2] = 0; c3[:, t0 + 1:, 2] = 1
+                            with ac(): pr = pred(baby.context(_gather(tm, ci), ci), ti, c3, ci).float().cpu()
+                            pos.append(fh(pr[:, torch.from_numpy(md[ti0] == 3)].flatten(0, 1)).view(B, -1, 2).numpy())
+                Q[mn] = np.concatenate(pos)
+            for gn, m in (("objet bougé", mv), ("objet bougé ET main PAS derrière au début", dc)):
+                if m.sum() < 5: log(f"   CÔTÉ {nm}, {gn} : trop peu de films ({int(m.sum())})"); continue
+                log(f"   CÔTÉ {nm}, {gn}, {int(m.sum())} films : vrai côté {side(hd)[m].mean():+.2f} | " + " | ".join(f"{mn} : côté {side(q)[m].mean():+.2f}, erreur de côté {np.abs(side(q) - side(hd))[m].mean():.2f}, main {nrm(q - hd)[m].mean():.2f} px" for mn, q in Q.items()))
         with torch.no_grad():                                         # L'OBJET (relevé du 16 déc.) : vrais gestes depuis l'image 3 -> où est l'objet 1, 4, 8 images plus tard ; et, s'il remplit les images, où est-il au milieu du film
             t0 = 3; ti0 = np.where((fr > t0) & (fr <= t0 + 8))[0]; q = {h: [] for h in (0, 1, 4, 8)}; qm = []; e = T - 1; qf, q2 = [], []
             sm = torch.from_numpy(md[ti0] != 0).to(dev); tv0 = np.where((md == 0) & (fr > t0) & (fr <= t0 + 8))[0]; v8 = torch.from_numpy(fr[tv0] == t0 + 8).to(dev)
