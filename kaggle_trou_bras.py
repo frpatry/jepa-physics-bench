@@ -9,5 +9,7 @@ REPO = "/tmp/jepa-physics-bench"; D = "/kaggle/working"; sh = lambda c: subproce
 sh(f"git clone -q https://github.com/frpatry/jepa-physics-bench {REPO}; git -C {REPO} log --oneline -1")
 sh("pip -q install git+https://github.com/rbalestr-lab/lejepa && echo LEJEPA OK; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
 eye = glob.glob("/kaggle/input/**/bras2b_0e_135k.pt", recursive=True)[0]; print(f"ŒIL {eye}", flush=True)
+INIT = os.environ.get("INIT", "")   # nom de fichier d'une imagination déjà entraînée (sortie d'un autre kernel, KSRC) : on repart d'elle
+if INIT: f = glob.glob(f"/kaggle/input/**/{INIT}", recursive=True); assert f, f"{INIT} introuvable dans /kaggle/input"; ARGS += f" --init {f[0]}"; print(f"REPREND {f[0]}", flush=True)
 sh(f"cd {REPO} && timeout 10h python -u av_trou_sens.py --ckpt {eye} --out {D}/{NOM}.pt --steps {STEPS} --every {EVERY} {ARGS} 2>&1 | grep --line-buffered -v Warn | tee {D}/{NOM}.log")
 sh(f"ls -la {D}")
