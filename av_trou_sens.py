@@ -18,13 +18,27 @@ vécu ; aucune étiquette, aucune imitation, rien n'est trié). La part de ses e
 import argparse, copy, math, os, time, multiprocessing as mp
 import numpy as np, torch, torch.nn.functional as F
 import av_phase0
-from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H, gen_world0   # gen_world0 d'av_phase0 : aiguille vers le monde du BRAS si le bébé en vient
+from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, _gather, H, gen_world0 as _gen_world0   # gen_world0 d'av_phase0 : aiguille vers le monde du BRAS si le bébé en vient
 from av_world0 import VIEW
 from av_resume import ridge
 from av_resume_fin import cell_fit
 from av_trou_train import wrap
 from av_plan0 import Push0, VMAX
 from av_phase0 import KEYS
+
+
+PAS = 1
+def gen_world0(n, stage, T, H, **kw):
+    """FILMS ESPACÉS (--pas N, 1er janv. 2027) : le MÊME jeu libre, fabriqué sur (T − 1)·N + 1 instants, dont on garde une image sur N (et ses sens à ces instants-là).
+    Rien n'est scripté ni trié ; le début et la fin du film sont seulement séparés par N fois plus de gestes. Le geste noté à une image gardée = la somme des N gestes qui y mènent."""
+    if PAS == 1: return _gen_world0(n, stage, T, H, **kw)
+    Tl = (T - 1) * PAS + 1; w = _gen_world0(n, stage, Tl, H, **kw); out = {}
+    for k, x in w.items():
+        if isinstance(x, np.ndarray) and x.ndim >= 2 and x.shape[1] == Tl:
+            if k == "CMD": c = np.zeros_like(x[:, ::PAS]); c[:, 1:] = x[:, 1:].reshape(len(x), T - 1, PAS, -1).sum(2); out[k] = c
+            else: out[k] = np.ascontiguousarray(x[:, ::PAS])
+        else: out[k] = x
+    return out
 
 
 def _gen(job):
@@ -101,7 +115,8 @@ def main():
     p.add_argument("--deux", type=float, default=0.0, help="DEUX TEMPS ENTRAÎNÉS (25 déc.) : part des tirages où il imagine d'abord ses sens (toucher, bras, ouïe) avec ses gestes, puis remplit les images non vues à partir de ces sens IMAGINÉS (au lieu des vrais, comme « yeux fermés ») ; cible = latents des vraies images ; 0 = éteint")
     p.add_argument("--soi", type=float, default=0.0, help="SES PROPRES ESSAIS : part visée (à la fin) des pas d'entraînement faits sur des films de ses essais ; 0 = éteint (comme avant)"); p.add_argument("--soi0", type=float, default=0.2, help="part de ses essais au tout début"); p.add_argument("--soi_ramp", type=int, default=150000, help="nombre de pas pour passer de --soi0 à --soi et du gros tremblement au petit")
     p.add_argument("--soi_bruit", type=float, default=0.05, help="tremblement du corps au début (par geste, en unités : 0.05 = 1,6 px ; geste maximal 0.1)"); p.add_argument("--soi_bruit1", type=float, default=0.006, help="tremblement à la fin"); p.add_argument("--soi_n", type=int, default=256, help="essais par lot"); p.add_argument("--soi_reuse", type=int, default=2, help="passages sur un lot de ses essais"); p.add_argument("--soi_workers", type=int, default=0, help="ouvriers pour ses essais (0 = un tiers de --workers)")
-    a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
+    p.add_argument("--pas", type=int, default=1, help="FILMS ESPACÉS : une image gardée sur N (même jeu libre ; N fois plus de gestes entre le début et la fin du film)")
+    a = p.parse_args(); globals()["PAS"] = a.pas; dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); rng = np.random.default_rng(0)
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False); bras = int(ck["cfg"].get("bras", 0))   # lu AVANT de créer les ouvriers : ils doivent fabriquer le monde du bébé
     if bras:                                                         # 31 déc. 2026 : bébé au BRAS -> films du monde du bras (jeu libre, 4–5 objets), mêmes devinettes ; XNH = l'image SANS son bras ni sa main
         av_phase0.BRAS = True
@@ -130,6 +145,7 @@ def main():
     sch = torch.optim.lr_scheduler.LambdaLR(opt, lambda i: min(1.0, (i + 1) / 200) * (a.lr_floor + (1 - a.lr_floor) * 0.5 * (1 + math.cos(math.pi * min(i, a.sched_steps or a.steps) / (a.sched_steps or a.steps)))))
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda"); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     log(f"paramètres qui apprennent : imagination {sum(q.numel() for q in pred.parameters() if q.requires_grad) / 1e6:.2f} M")
+    if a.pas > 1: log(f"FILMS ESPACÉS : une image sur {a.pas} -> {(T - 1) * a.pas} gestes entre la première et la dernière image (même jeu libre, rien de scripté ni de trié ; le milieu reste caché)")
     if bras: log(f"MONDE DU BRAS (--bras {bras}) : films d'entraînement = le jeu libre du bébé (4–5 objets), films de mesure à UN objet ; image de fin SANS son bras ni sa main ; gestes = angles")
     log(f"FILM À TROU REMPLI AVEC SES SENS : œil gelé, imagination copiée, {a.steps} pas, lots de {a.bs}, part « film à trou » {a.share:.0%} (moitié variante A, moitié B), image de fin SANS sa main ; variante B {a.share_b:.0%} ; films sans contact {a.calme:.0%} ; yeux fermés {a.ferme:.0%} ; deux temps entraînés {a.deux:.0%} ; monde {wkw}")
 
