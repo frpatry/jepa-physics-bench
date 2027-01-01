@@ -31,7 +31,7 @@ NT = 16                                                # toucher : 8 zones × (c
 
 
 def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), reach=(0.7, 0.9), hand=(0.07, 0.07), echo=0.5, damp=0.5, calm=0.3, lent=0.25,
-             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False, sides=(0.5, 0.25, 0.25), sens=1, tron=4, nmain=4):
+             glen=(6, 16), p_turn=0.8, turn=0.15, obj_scale=1.0, mobile=False, force_mtype=None, force_tcut=None, mobile_delay=0, mob_size=0.10, within=False, nohand=False, sides=(0.5, 0.25, 0.25), sens=1, tron=4, nmain=4, pilot=None, init=None):
     """mobile : un MOBILE hors de portée relié au geste RÉEL de la main par un ruban invisible (comme l'étape 0c d'av_world0 : relié / autonome / coupé en route).
     sides : parts des films où le bras entre par le BAS, par la GAUCHE, par la DROITE de l'image (décision user du 25 déc. 2026). L'angle de l'épaule est mesuré
     DANS L'IMAGE (bas : autour de −π/2, gauche : autour de 0, droite : autour de −π) : le sens du bras dit donc d'où vient le bras, même les yeux fermés.
@@ -39,7 +39,10 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
     avant-bras et bras découpés chacun en 4 tronçons × 2 côtés ; (2) UN SEUL CORPS — longueurs du bras et taille de la main FIXES, les mêmes dans tous les films et à
     toutes les étapes (reach ignoré, aucun tirage par film ; la main et l'épaisseur du bras suivent le MILIEU de la plage hand de l'étape : vus plus gros au début, sentis pareil) ; (3) SENS DU BRAS sans ambiguïté — PROP a 6 valeurs : les 4 d'avant + où est son corps
     par rapport à ce qu'il regarde (direction centre de l'image -> épaule, constante dans le film). sens=1 = le monde du premier bébé au bras, inchangé.
-    within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou)."""
+    within : objets posés À PORTÉE du bras. nohand : rend aussi XNH = l'image SANS son bras ni sa main (examens, image de fin du film à trou).
+    MONDE JOUABLE (1er janv. 2027, av_bras_jeu.py) — la MÊME fabrique, pilotée de l'extérieur, aucune physique recopiée : init(C) peut déplacer les objets (C["P"], sur place) et
+    rend la pose de départ q ; pilot(t, C) rend la volonté (vitesses d'épaule et de coude) qui mène à l'image t, en voyant tout ce qui a été vécu jusqu'à l'image t − 1 (tableaux de C).
+    Sans init ni pilot : rien ne change (mêmes tirages, mêmes films)."""
     rng = np.random.default_rng(seed); K = max(6, int(nobj[1])); yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
     X = np.zeros((n, T, H, H, 3), np.float32); A = np.zeros((n, T, a_sub * 2, NB), np.float32); nt = 2 * (nmain + 4 * tron) if sens == 2 else NT; TOUCH = np.zeros((n, T, nt), np.float32); PROP = np.zeros((n, T, 6 if sens == 2 else 4), np.float32)
     CMD = np.zeros((n, T, 2), np.float32); HAND = np.zeros((n, T, 2), np.float32); ELBOW = np.zeros((n, T, 2), np.float32); Q = np.zeros((n, T, 2), np.float32); RH = np.zeros(n, np.float32)
@@ -92,6 +95,11 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
             D0 = discs(qc)
             if N == 0 or all(np.all(np.linalg.norm(D0 - P[k], axis=1) > 1.15 * s[k] + DRAD + 0.01) for k in range(N)): q = qc; break
         if q is None: q = np.array([qc0 - side * 0.6, side * 1.2])
+        C = None
+        if pilot is not None or init is not None:
+            C = dict(i=i, S=S, L1=L1, L2=L2, Rh=Rh, hw=hw, side=side, lim=(q1lo, q1hi, q2lo, q2hi), qc0=qc0, P=P, ang=ang, s=s, rc=rc, kind=kind, cols=cols, m=m, mat=mat, q=q, geom=geom, discs=discs, DRAD=DRAD,
+                     xx=xx, yy=yy, X=X, XNH=XNH, TOUCH=TOUCH, PROP=PROP, CMD=CMD, HAND=HAND, Q=Q, POS=POS, ANG=ANG, W=W, win=win)
+            if init is not None: q = np.asarray(init(C), np.float64)
         if mobile:
             mt = int(rng.choice(3, p=[0.55, 0.25, 0.20])); tcut = int(rng.integers(5, T - 4)); mt = mt if force_mtype is None else force_mtype
             tcut = (tcut if force_tcut is None else force_tcut) if mt == 2 else T; MTYPE[i] = mt; M0 = (0.5 + rot(np.array([rng.uniform(0.25, 0.75), rng.uniform(0.15, 0.3)]) - 0.5)).astype(np.float32)
@@ -100,12 +108,14 @@ def gen_bras(n, T=16, H=32, seed=0, a_sub=2, hum=0.15, vmax=0.1, nobj=(4, 5), re
         ev = []; left = 0; om_cmd = np.zeros(2); phi = 0.0; spd = 0.0; tr = 0.0; stuck = 0; hv = np.zeros(T); dq_real = np.zeros(2)
         for t in range(T):
             if t > 0:
-                if left <= 0:                                        # JEU LIBRE : un nouveau geste, tiré au hasard (jamais d'après un objet ni d'après le toucher)
-                    phi = float(rng.uniform(0, 2 * math.pi)); left = int(round(math.exp(rng.uniform(math.log(glen[0]), math.log(glen[1]))))); stuck = 0
-                    spd = float(np.exp(rng.uniform(math.log(0.006), math.log(0.03)))) if rng.random() < lent else float(np.exp(rng.uniform(math.log(0.03), math.log(vmax))))
-                    tr = float(rng.normal(0, turn)) if rng.random() < p_turn else 0.0
-                left -= 1; phi += tr
-                om_cmd = spd * np.array([math.cos(phi) / (L1 + L2), math.sin(phi) / L2]) + rng.normal(0, min(0.004, 0.2 * spd), 2) / (L1 + L2)
+                if pilot is not None: C["ev"], C["hv"] = ev, hv; om_cmd = np.asarray(pilot(t, C), np.float64)   # MONDE JOUABLE : la volonté vient de l'extérieur
+                else:
+                    if left <= 0:                                    # JEU LIBRE : un nouveau geste, tiré au hasard (jamais d'après un objet ni d'après le toucher)
+                        phi = float(rng.uniform(0, 2 * math.pi)); left = int(round(math.exp(rng.uniform(math.log(glen[0]), math.log(glen[1]))))); stuck = 0
+                        spd = float(np.exp(rng.uniform(math.log(0.006), math.log(0.03)))) if rng.random() < lent else float(np.exp(rng.uniform(math.log(0.03), math.log(vmax))))
+                        tr = float(rng.normal(0, turn)) if rng.random() < p_turn else 0.0
+                    left -= 1; phi += tr
+                    om_cmd = spd * np.array([math.cos(phi) / (L1 + L2), math.sin(phi) / L2]) + rng.normal(0, min(0.004, 0.2 * spd), 2) / (L1 + L2)
                 vh_ = jac(q, len(DR) - 1) @ om_cmd; nv_ = float(np.linalg.norm(vh_))
                 if nv_ > vmax: om_cmd = om_cmd * vmax / nv_          # la main ne va pas plus vite qu'avant
                 CMD[i, t] = om_cmd; q0 = q.copy(); qn = clipq(q0 + om_cmd)
@@ -192,7 +202,7 @@ STAGES_B = {"0a": dict(hand=(0.16, 0.20), reach=(0.8, 1.0), nobj=(0, 0)),       
             "0c": dict(hand=(0.10, 0.13), reach=(0.62, 0.68), nobj=(0, 0), mobile=True),       # CONTINGENCE : un mobile hors de portée relié au geste
             "0d": dict(hand=(0.08, 0.11), reach=(0.95, 1.0), nobj=(1, 2), within=True),        # JE TOUCHE : 1–2 objets à portée, au repos
             "0e": dict(hand=(0.07, 0.07), reach=(0.7, 0.9), nobj=(4, 5))}                      # JE JOUE : jeu libre, 4–5 objets (décision user)
-PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum", "sides", "sens", "tron", "nmain")
+PASS = ("echo", "damp", "calm", "mob_size", "force_mtype", "force_tcut", "mobile_delay", "obj_scale", "nohand", "lent", "nobj", "a_sub", "hum", "sides", "sens", "tron", "nmain", "pilot", "init")
 
 
 def gen_bras_stage(n, stage="0e", T=16, H=32, seed=0, **kw):
