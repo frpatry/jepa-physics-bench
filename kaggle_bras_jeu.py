@@ -3,7 +3,7 @@ JEU AU BRAS sur KAGGLE (1er janv. 2027) : fait jouer une imagination « film à 
 PRED = nom du fichier .pt ; JEUX = lignes « nom|options de av_bras_jeu.py » séparées par « ;; ». Poussé par kaggle_bras_jeu_push.sh.
 """
 import glob, os, subprocess
-PRED = os.environ["PRED"]; JEUX = [j.split("|", 1) for j in os.environ["JEUX"].split(";;")]
+PRED = os.environ["PRED"]; JEUX = [[x.strip() for x in j.split("|", 1)] for j in os.environ["JEUX"].split(";;")]
 REPO = "/tmp/jepa-physics-bench"; D = "/kaggle/working"; sh = lambda c: subprocess.run(c, shell=True, check=False)
 sh(f"git clone -q https://github.com/frpatry/jepa-physics-bench {REPO}; git -C {REPO} log --oneline -1")
 sh("pip -q install git+https://github.com/rbalestr-lab/lejepa && echo LEJEPA OK; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
