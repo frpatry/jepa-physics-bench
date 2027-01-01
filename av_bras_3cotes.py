@@ -24,7 +24,7 @@ def cell_fit(*x):
 
 
 def main():
-    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", default=""); p.add_argument("--n", type=int, default=700, help="scènes"); p.add_argument("--lots", type=int, default=4, help="lots de 250 films de jeu libre pour les lecteurs")
+    p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", default=""); p.add_argument("--n", type=int, default=3000, help="scènes"); p.add_argument("--lots", type=int, default=9, help="lots de 250 films de jeu libre pour les lecteurs")
     p.add_argument("--speed", type=float, default=0.03, help="vitesse de la main (unités du monde par image ; 0.03 ≈ 1 px)"); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False); PI = math.pi
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False); bras = int(ck["cfg"].get("bras", 0)); assert bras, "écrit pour le bébé au bras"; av_phase0.BRAS = True
@@ -55,7 +55,7 @@ def main():
     Xr, Yr, Xi, Yi = [], [], {k: [] for k in IM}, []
     for c0 in range(a.lots):
         w0 = av_phase0.gen_world0(250, "0e", T, H, seed=666_000 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0])); R3, R11, Q = passe(b); ob = w0["POS"][:, :, 0] * H
-        Xr += [R3, R11]; Yr += [torch.from_numpy(ob[:, t0]).float(), torch.from_numpy(ob[:, e]).float()]; Yi.append(torch.from_numpy(ob[:, e]).float())
+        Xr += [R3, R11]; Yr += [torch.from_numpy(ob[:, t0]).float(), torch.from_numpy(ob[:, e]).float()]; Yi.append(torch.from_numpy(ob[:, e]).float()); OBL = ob; P3L = R3
         for k in IM: Xi[k].append(Q[k])
     Xr, Yr = torch.cat(Xr), torch.cat(Yr); ko = torch.isfinite(Yr).all(-1); Xr, Yr = Xr[ko], Yr[ko]; cu = len(Xr) * 4 // 5; fo = cell_fit(Xr[:cu], Yr[:cu], d, npf, dev)
     log(f"lecteur d'objet (instrument) sur de vraies cases jamais vues : {float((fo(Xr[cu:]) - Yr[cu:]).norm(dim=-1).mean()):.2f} px | {time.time() - t_:.0f}s")
@@ -91,11 +91,18 @@ def main():
         ob = np.concatenate([w["POS"][:, :, 0] for w in L]) * H; hd = np.concatenate([w["HAND"] for w in L]) * H; ct = np.concatenate([np.abs(w["TOUCH"]).sum(-1) > 0 for w in L])
         RES[nm] = dict(sc=np.array(SC[nm]), ob=ob, hd=hd, ct=ct, R3=R3, R11=R11, Q=Q, p3=fo(R3).numpy(), p11=fo(R11).numpy())
     # lecteur NEUF par imagination : cases IMAGINÉES de l'image 11 -> où est vraiment l'objet à l'image 11 (jeu libre + première moitié des scènes ; jugé sur la seconde moitié)
-    FN = {}
+    FN, FL = {}, {}
+    for k in IM:                                                        # lecteur NEUF « jeu libre seulement » : n'a jamais vu ces scènes (il ne peut pas deviner le résultat d'après leur construction) ; dernier lot de jeu libre gardé pour le juger
+        X, Y = torch.cat(Xi[k][:-1]), torch.cat(Yi[:-1]); kk = torch.isfinite(Y).all(-1); FL[k] = cell_fit(X[kk], Y[kk], d, npf, dev)
+    dr = OBL[:, e] - OBL[:, t0]; fin = np.isfinite(dr).all(-1); mv = fin & (nrm(dr) > 2); im = fin & (nrm(dr) < 0.3); p3l = fo(P3L).numpy()
+    log(f"\n=== 0. JEU LIBRE (250 films jamais vus des lecteurs, un objet) : objet bougé de plus de 2 px entre l'image {t0} et l'image {e} dans {int(mv.sum())} films ({nrm(dr)[mv].mean() if mv.any() else 0:.1f} px), pas bougé dans {int(im.sum())}")
+    for k in IM:
+        for ln, di in ((f"{k}, lecteur des vraies cases", fo(Xi[k][-1]).numpy() - p3l), (f"{k}, lecteur NEUF (jeu libre seulement)", FL[k](Xi[k][-1]).numpy() - OBL[:, t0])):
+            log(f"      {ln:>62s} : objet BOUGÉ -> part du vrai déplacement {float((di[mv] * dr[mv]).sum() / max((dr[mv] ** 2).sum(), 1e-6)):+.0%}, direction {float(np.mean((di[mv] * dr[mv]).sum(-1) / (nrm(di[mv]) * nrm(dr[mv]) + 1e-9))):+.2f} | PAS bougé -> lu déplacé de {nrm(di[im]).mean():.1f} px")
     for k in IM:
         X = [torch.cat(Xi[k])] + [RES[nm]["Q"][k][torch.from_numpy(RES[nm]["sc"] < half)] for nm in RES]; Y = [torch.cat(Yi)] + [torch.from_numpy(RES[nm]["ob"][RES[nm]["sc"] < half, e]).float() for nm in RES]
         X, Y = torch.cat(X), torch.cat(Y); kk = torch.isfinite(Y).all(-1); FN[k] = cell_fit(X[kk], Y[kk], d, npf, dev)
-    log(f"lecteurs neufs appris sur les cases imaginées (jeu libre + {half} scènes) ; tout ce qui suit est mesuré sur les {n_sc - half} AUTRES scènes | {time.time() - t_:.0f}s")
+    log(f"\nlecteurs neufs appris sur les cases imaginées ; les parties 1 et 2 sont mesurées sur les {n_sc - half} scènes que le lecteur « moitié » n'a pas vues | {time.time() - t_:.0f}s")
 
     def stats(di, dr, m):                                               # part du vrai déplacement, direction, longueur lue
         if m.sum() < 3: return "trop peu de films"
@@ -103,7 +110,8 @@ def main():
     LECT = {"vraies cases de l'image 11 (PLAFOND : ce que l'œil voit)": lambda r: r["p11"] - r["p3"], "recopier l'image 3 (PLANCHER)": lambda r: np.zeros_like(r["p3"])}
     for k in IM:
         LECT[f"{k}, lecteur des vraies cases"] = lambda r, k=k: fo(r["Q"][k]).numpy() - r["p3"]
-        LECT[f"{k}, lecteur NEUF"] = lambda r, k=k: FN[k](r["Q"][k]).numpy() - r["ob"][:, t0]
+        LECT[f"{k}, lecteur NEUF (jeu libre seulement)"] = lambda r, k=k: FL[k](r["Q"][k]).numpy() - r["ob"][:, t0]
+        LECT[f"{k}, lecteur NEUF (a vu la moitié des scènes)"] = lambda r, k=k: FN[k](r["Q"][k]).numpy() - r["ob"][:, t0]
     log(f"\n=== 1. PAR CÔTÉ : l'objet entre l'image {t0} et l'image {e} (films où il a vraiment bougé de plus de 2 px ; contrôle : films où il n'a pas bougé)")
     for nm, r in RES.items():
         te = r["sc"] >= half; dr = r["ob"][:, e] - r["ob"][:, t0]; mv = te & (nrm(dr) > 2); im = te & (nrm(dr) < 0.3); ctc = r["ct"][:, t0 + 1:e + 1].any(1)
