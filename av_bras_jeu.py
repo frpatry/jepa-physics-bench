@@ -32,6 +32,7 @@ def ik(C, ht):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--n_ep", type=int, default=40); p.add_argument("--steps", type=int, default=120)
     p.add_argument("--var", default="B"); p.add_argument("--n_exec", type=int, default=4, help="gestes exécutés avant de regarder et remplir de nouveau"); p.add_argument("--easy", default="", help="derriere / cote / devant : où démarre la main par rapport à l'objet, vu du but ; vide = n'importe où près de l'objet")
+    p.add_argument("--scene", default="", help="droite (1er janv. 2027, test « presque facile » de l'user) : le bras entre par le BAS de l'image, l'objet est à GAUCHE, le but à sa DROITE ; avec --easy bas la main démarre SOUS l'objet (du côté de l'épaule), avec --easy derriere à sa gauche")
     p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--lots", type=int, default=8, help="lots de 250 films de jeu libre pour les lecteurs"); p.add_argument("--warm", type=int, default=4, help="images immobiles avant le premier regard")
     p.add_argument("--gif", default="", help="dossier : un GIF par épisode (les --viz_ep premiers, avec l'image du but) + une planche"); p.add_argument("--viz_ep", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
@@ -87,11 +88,14 @@ def main():
     def episode(ep, end):                                               # end : None = hasard, True = image du but, False = sans image du but
         E = dict(ok=False, plan=None, k=0, logs=[], g=None, gimg=None); rng = np.random.default_rng(40_000 + ep)
         def init(C):
-            r2 = np.random.default_rng(30_000 + ep); Lr = C["L1"] + C["L2"]; rc, Rh, S = float(C["rc"][0]), C["Rh"], C["S"]; off = {"derriere": 0.0, "cote": PI / 2, "devant": PI}.get(a.easy)
+            r2 = np.random.default_rng(30_000 + ep); Lr = C["L1"] + C["L2"]; rc, Rh, S = float(C["rc"][0]), C["Rh"], C["S"]; off = {"derriere": 0.0, "cote": PI / 2, "devant": PI}.get(a.easy); sd = a.scene == "droite"
+            if sd and abs(C["qc0"] + PI / 2) > 1e-6: return C["q"]        # scène « droite » : seulement les corps dont le bras entre par le bas
             for _ in range(5000):
-                P = r2.uniform(0.25, 0.75, 2); a_ = r2.uniform(0, 2 * PI); g = P + r2.uniform(a.dmin, a.dmax) * np.array([math.cos(a_), math.sin(a_)])
+                P = np.array([r2.uniform(0.22, 0.42), r2.uniform(0.30, 0.60)]) if sd else r2.uniform(0.25, 0.75, 2); a_ = r2.uniform(-0.2, 0.2) if sd else r2.uniform(0, 2 * PI); g = P + r2.uniform(a.dmin, a.dmax) * np.array([math.cos(a_), math.sin(a_)])
                 if np.linalg.norm(P - S) > Lr - rc - 0.12 or not np.all((g > 0.15) & (g < 0.85)) or np.linalg.norm(g - S) > Lr - 0.05: continue
-                b_ = a_ + PI + off * r2.choice([-1.0, 1.0]) if off is not None else r2.uniform(0, 2 * PI); hh = P + (rc + Rh + (r2.uniform(0.04, 0.10) if off is not None else r2.uniform(0.03, 0.20))) * np.array([math.cos(b_), math.sin(b_)])
+                b_ = a_ + PI + off * r2.choice([-1.0, 1.0]) if off is not None else r2.uniform(0, 2 * PI)
+                if a.easy == "bas": b_ = PI / 2 + r2.uniform(-0.3, 0.3); off = 0.0   # main SOUS l'objet (vers l'épaule), à la distance des départs « faciles »
+                hh = P + (rc + Rh + (r2.uniform(0.04, 0.10) if off is not None else r2.uniform(0.03, 0.20))) * np.array([math.cos(b_), math.sin(b_)])
                 if not np.all((hh > 0.05) & (hh < 0.95)): continue
                 q = ik(C, hh)
                 if q is None or not np.all(np.linalg.norm(C["discs"](q) - P, axis=1) > 1.15 * C["s"][0] + C["DRAD"] + 0.01): continue
