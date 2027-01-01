@@ -13,7 +13,11 @@ import numpy as np, torch, torch.nn.functional as F
 import av_phase0
 from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, H
 from av_world0 import VIEW
-from av_trou_sens import lecteur_nl, cell_fit
+from av_trou_sens import lecteur_nl, cell_fit as _cell_fit
+
+
+def cell_fit(*x):
+    with torch.enable_grad(): return _cell_fit(*x)
 
 
 def main():
