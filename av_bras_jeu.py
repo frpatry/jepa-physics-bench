@@ -17,6 +17,7 @@ from av_world5 import shape_alpha
 from av_jepa import render_audio, SPF, SR
 from av_bras0 import gen_bras_stage
 from av_trou_train import wrap
+import av_trou_sens
 from av_trou_sens import lecteur_nl
 
 
@@ -33,11 +34,12 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", required=True); p.add_argument("--n_ep", type=int, default=40); p.add_argument("--steps", type=int, default=120)
     p.add_argument("--var", default="B"); p.add_argument("--n_exec", type=int, default=4, help="gestes exécutés avant de regarder et remplir de nouveau"); p.add_argument("--easy", default="", help="derriere / cote / devant : où démarre la main par rapport à l'objet, vu du but ; vide = n'importe où près de l'objet")
     p.add_argument("--scene", default="", help="droite (1er janv. 2027, test « presque facile » de l'user) : le bras entre par le BAS de l'image, l'objet est à GAUCHE, le but à sa DROITE ; avec --easy bas la main démarre SOUS l'objet (du côté de l'épaule), avec --easy derriere à sa gauche")
+    p.add_argument("--pas", type=int, default=1, help="FILMS ESPACÉS (1er janv. 2027) : l'imagination a appris sur des films à une image sur N -> le but est posé (T − 1) × N gestes plus loin, le bras rempli a un point tous les N gestes ; lecteurs refaits sur des films espacés ; variante B seulement")
     p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--lots", type=int, default=8, help="lots de 250 films de jeu libre pour les lecteurs"); p.add_argument("--warm", type=int, default=4, help="images immobiles avant le premier regard")
     p.add_argument("--gif", default="", help="dossier : un GIF par épisode (les --viz_ep premiers, avec l'image du but) + une planche"); p.add_argument("--viz_ep", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False)
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False); bras = int(ck["cfg"].get("bras", 0)); assert bras, "écrit pour le bébé au bras"
-    av_phase0.BRAS = True
+    av_phase0.BRAS = True; av_trou_sens.PAS = a.pas; assert a.pas == 1 or a.var == "B", "films espacés : variante B seulement (le début = l'instant présent)"
     if bras == 2: av_phase0.BRAS_KW.update(sens=2, nmain=16)
     cfg, st = ck["cfg"], {k_: (x.to(dev) if torch.is_tensor(x) else x) for k_, x in ck["norm"].items()}; T = int(cfg.get("T", 16)); d = cfg["d"]
     baby = baby_from_cfg(cfg, dev); baby.load_state_dict(ck["m"]); baby.eval(); tgt = copy.deepcopy(baby.enc); tgt.load_state_dict(ck["tgt"]); tgt.eval(); av_phase0.T = T
@@ -57,12 +59,12 @@ def main():
     # ---- LECTEURS de SON sens du bras (jeu libre, un objet) : latent du bras -> les angles que son bras lui donne ; -> la main (instrument, pour décrire) ----
     Xa, Yq, Yh = [], [], []
     for c0 in range(a.lots):
-        w0 = av_phase0.gen_world0(250, "0e", T, H, seed=555_000 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0]))
+        w0 = av_trou_sens.gen_world0(250, "0e", T, H, seed=555_000 + c0, nobj=(1, 1), nohand=True, **we); b = to_torch(to_np([w0]))
         for i in range(0, 250, 50):
             with ac(): tok, _ = to_tok0({k_: x[i:i + 50] for k_, x in b.items()}, st, v, P_, dev); z = F.layer_norm(tgt(tok, allN.expand(len(tok), -1)).float(), (d,))
             Xa.append(z[:, arm].flatten(0, 1).cpu()); Yq.append(torch.from_numpy(w0["PROP"][i:i + 50, :, :2].reshape(-1, 2)).float()); Yh.append(torch.from_numpy((w0["HAND"][i:i + 50] * H).reshape(-1, 2)).float())
     Xa, Yq, Yh = torch.cat(Xa), torch.cat(Yq), torch.cat(Yh); cut = len(Xa) * 4 // 5; fq = lecteur_nl(Xa[:cut], Yq[:cut], dev); fh = lecteur_nl(Xa[:cut], Yh[:cut], dev)
-    log(f"JOUER AU BRAS (imagination du pas {pk.get('it', '?')}) : variante {a.var}, but posé à l'image {e} du film, {a.n_exec} gestes puis il regarde de nouveau | lecteurs de son sens du bras (films jamais vus) : "
+    log(f"JOUER AU BRAS (imagination du pas {pk.get('it', '?')}) : variante {a.var}, but posé à l'image {e} du film = {(e - t0) * a.pas} gestes plus loin (une image sur {a.pas}), {a.n_exec} gestes puis il regarde de nouveau | lecteurs de son sens du bras (films jamais vus) : "
         f"angles {float((fq(Xa[cut:]) - Yq[cut:]).abs().mean()) * 180:.2f}° ; main {float((fh(Xa[cut:]) - Yh[cut:]).norm(dim=-1).mean()):.2f} px | {time.time() - t_:.0f}s")
 
     rga = np.random.default_rng(7); pad = lambda x: np.concatenate([x, np.zeros((T - len(x),) + x.shape[1:], x.dtype)]) if len(x) < T else x
@@ -105,11 +107,11 @@ def main():
             j = t - a.warm - 1; tl = t - 1; i = C["i"]
             if j < 0 or not E["ok"]: return np.zeros(2)
             if end is None: ph = rng.uniform(0, 2 * PI); return 0.06 * np.array([math.cos(ph) / (C["L1"] + C["L2"]), math.sin(ph) / C["L2"]])
-            if E["plan"] is None or E["k"] >= min(a.n_exec, len(E["plan"])):
+            if E["plan"] is None or E["k"] >= a.n_exec:
                 E["plan"], ph_, gi = fill(C, tl, end, E["g"]); E["k"] = 0; E["gimg"] = gi if E["gimg"] is None else E["gimg"]
-                h, P, g = C["HAND"][i, tl].astype(np.float64), C["POS"][i, tl, 0].astype(np.float64), E["g"]; u = lambda q: q / (np.linalg.norm(q) + 1e-9); og, oh = g - P, P - h; pd = ph_[min(a.n_exec, len(ph_)) - 1] - h
-                E["logs"].append(dict(j=j, d=float(np.linalg.norm(og)) * H, side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H, full=float(np.linalg.norm(ph_[-1] - h)) * H, endobj=float(np.linalg.norm(ph_[-1] - P)) * H))
-            qs = np.array([C["PROP"][i, tl, 0] * PI - PI, C["PROP"][i, tl, 1] * PI]); om = E["plan"][E["k"]] - qs; E["k"] += 1; return om   # la volonté qui mène son bras là où il l'a rempli
+                h, P, g = C["HAND"][i, tl].astype(np.float64), C["POS"][i, tl, 0].astype(np.float64), E["g"]; u = lambda q: q / (np.linalg.norm(q) + 1e-9); og, oh = g - P, P - h; ix = min(max(math.ceil(a.n_exec / a.pas) - 1, 0), len(ph_) - 1); pd = ph_[ix] - h; sd_ = lambda x: float(u(P - x) @ u(og)); kn = int(np.linalg.norm(ph_ - P, axis=1).argmin())
+                E["logs"].append(dict(j=j, d=float(np.linalg.norm(og)) * H, side=float(u(oh) @ u(og)), toobj=float(u(pd) @ u(oh)), togoal=float(u(pd) @ u(og)), amp=float(np.linalg.norm(pd)) * H, gap=float(np.linalg.norm(oh)) * H, full=float(np.linalg.norm(ph_[-1] - h)) * H, endobj=float(np.linalg.norm(ph_[-1] - P)) * H, dside=sd_(ph_[ix]) - sd_(h), sidemin=sd_(ph_[kn]), tmin=(kn + 1) * a.pas))
+            qs = np.array([C["PROP"][i, tl, 0] * PI - PI, C["PROP"][i, tl, 1] * PI]); ix = min(E["k"] // a.pas, len(E["plan"]) - 1); om = (E["plan"][ix] - qs) / (a.pas - E["k"] % a.pas); E["k"] += 1; return om   # la volonté qui mène son bras là où il l'a rempli
         w = gen_bras_stage(1, "0e", a.warm + 1 + a.steps, H, seed=50_000 + ep, pilot=pilot, init=init, **gk); return w, E
 
     POL = {"hasard": None, "film à trou, image du but": True, "contrôle : film à trou SANS image du but": False}; RES = {k: [] for k in POL}; LG = {k: [] for k in POL}; TL = {k: [] for k in POL}; VIZ = []; ep = 0; n_ok = 0
@@ -119,7 +121,8 @@ def main():
             w, E = episode(ep, end)
             if not E["ok"]: ok = False; break
             g = E["g"]; ts = a.warm; Pp = w["POS"][0, ts:, 0] * H; D = np.linalg.norm(Pp - g * H, axis=-1); mvs = np.linalg.norm(np.diff(Pp, axis=0), axis=-1); tc = np.abs(w["TOUCH"][0, ts + 1:]).sum(-1) > 0; part = w["PART"][0, ts + 1:, 0]; push = mvs > 0.2
-            Hm = np.linalg.norm(np.diff(w["HAND"][0, ts:] * H, axis=0), axis=-1); TL[nm].append(np.stack([Hm, mvs, tc.astype(np.float32), D[1:]]))
+            Hm = np.linalg.norm(np.diff(w["HAND"][0, ts:] * H, axis=0), axis=-1); oh_ = Pp - w["HAND"][0, ts:] * H; og_ = g * H - Pp; sd = (oh_ * og_).sum(-1) / (np.linalg.norm(oh_, axis=-1) * np.linalg.norm(og_, axis=-1) + 1e-9)
+            TL[nm].append(np.stack([Hm, mvs, tc.astype(np.float32), D[1:], sd[1:], np.linalg.norm(oh_, axis=-1)[1:]]))
             RES[nm].append(dict(d0=D[0], fin=D[0] - D[-1], best=D[0] - D.min(), any=tc.any(), touch=tc.mean(), path=mvs.sum(), good=float((np.diff(D)[push] < 0).mean()) if push.any() else np.nan, npush=int(push.sum()),
                                 main=float((part == 3).sum() / max((part > 0).sum(), 1)) if (part > 0).any() else np.nan, out=float(np.mean(~w["INVIEW"][0, ts:]))))
             for i_, x_ in enumerate(E["logs"]): x_["dn"] = E["logs"][i_ + 1]["d"] if i_ + 1 < len(E["logs"]) else float(D[-1]); x_["ep"] = ep
@@ -145,13 +148,13 @@ def main():
     nb = 5; log(f"\n=== AU FIL DU TEMPS ({nb} tranches ; moyenne des épisodes) : la main bouge de … px par geste | gestes au contact | objet déplacé dans la tranche | distance au but")
     for nm in POL:
         q_ = np.stack(TL[nm]); ed = np.linspace(0, q_.shape[2], nb + 1).astype(int); log(f"   {nm.strip()}")
-        for b_ in range(nb): z = q_[:, :, ed[b_]:ed[b_ + 1]]; log(f"      gestes {ed[b_]:3d}–{ed[b_ + 1]:3d} : main {z[:, 0].mean():.2f} px par geste | au contact {z[:, 2].mean():.0%} des gestes | objet déplacé de {z[:, 1].sum(-1).mean():4.1f} px | but à {z[:, 3, -1].mean():4.1f} px")
+        for b_ in range(nb): z = q_[:, :, ed[b_]:ed[b_ + 1]]; log(f"      gestes {ed[b_]:3d}–{ed[b_ + 1]:3d} : main {z[:, 0].mean():.2f} px par geste | au contact {z[:, 2].mean():.0%} des gestes | objet déplacé de {z[:, 1].sum(-1).mean():4.1f} px | but à {z[:, 3, -1].mean():4.1f} px | main DERRIÈRE l'objet vu du but (côté > +0,7) {np.mean(z[:, 4] > 0.7):.0%} des gestes (côté moyen {z[:, 4].mean():+.2f}) | main à {z[:, 5].mean():4.1f} px de l'objet")
     log("\n=== LES BRAS REMPLIS (tous les regards) : où va la main dans le bras qu'il remplit ?")
     for nm in POL:
         L_ = LG[nm]
         if not L_: continue
         for gn, S_ in (("tous les regards", L_), ("main DERRIÈRE l'objet (> +0,7)", [x for x in L_ if x["side"] > 0.7]), ("main ailleurs", [x for x in L_ if x["side"] <= 0.7]), ("main LOIN de l'objet (> 8 px)", [x for x in L_ if x["gap"] > 8])):
-            if len(S_) >= 5: log(f"   {nm:>42s} | {gn:>30s} : {len(S_):4d} regards | les {a.n_exec} gestes remplis partent vers l'objet {np.mean([x['toobj'] for x in S_]):+.2f}, dans le sens du but {np.mean([x['togoal'] for x in S_]):+.2f}, longueur {np.mean([x['amp'] for x in S_]):.1f} px | bras entier : long de {np.mean([x['full'] for x in S_]):.1f} px, finit à {np.mean([x['endobj'] for x in S_]):.1f} px de l'objet (la main en était à {np.mean([x['gap'] for x in S_]):.1f}) | au regard suivant le but est {np.mean([x['dn'] - x['d'] for x in S_]):+.2f} px plus loin")
+            if len(S_) >= 5: log(f"   {nm:>42s} | {gn:>30s} : {len(S_):4d} regards | les {a.n_exec} gestes remplis partent vers l'objet {np.mean([x['toobj'] for x in S_]):+.2f}, dans le sens du but {np.mean([x['togoal'] for x in S_]):+.2f}, longueur {np.mean([x['amp'] for x in S_]):.1f} px | bras entier : long de {np.mean([x['full'] for x in S_]):.1f} px, finit à {np.mean([x['endobj'] for x in S_]):.1f} px de l'objet (la main en était à {np.mean([x['gap'] for x in S_]):.1f}) | au regard suivant le but est {np.mean([x['dn'] - x['d'] for x in S_]):+.2f} px plus loin | SE PLACE-T-IL ? ses premiers gestes remplis changent le côté de {np.mean([x['dside'] for x in S_]):+.2f} ; au plus près de l'objet (dans {np.mean([x['tmin'] for x in S_]):.0f} gestes) la main remplie est du côté {np.mean([x['sidemin'] for x in S_]):+.2f} (+1 = pile derrière)")
     if a.gif and VIZ:
         from PIL import Image; os.makedirs(a.gif, exist_ok=True); Z = 6
         def big(im, g=None):
