@@ -9,7 +9,7 @@ Lignes : gestes au hasard | un plan tiré au hasard (mêmes plans, sans note) | 
 Aucun apprentissage. --pred est accepté (même lanceur Kaggle) mais ne sert pas à l'étape 1.
   python av_bras_plan.py --ckpt .../bras2b_0e_135k.pt --scene droite --easy bas --hh 16 --gif /kaggle/working/gif_plan
 """
-import argparse, copy, math, os, time
+import argparse, copy, math, multiprocessing as mp, os, time
 import numpy as np, torch, torch.nn.functional as F
 import av_phase0
 from av_phase0 import baby_from_cfg, to_tok0, to_np, to_torch, layout, H
@@ -29,6 +29,10 @@ def draw_arm(img, S, e, h, hw, Rh, xx, yy):
     hx = np.clip((Rh * 0.85 - np.maximum(abs(a_), abs(b_))) * H + 0.5, 0, 1)[..., None].astype(np.float32); return img * (1 - hx) + hx
 
 
+_JOB = None
+def _run(i): return _JOB(i)                                       # les plans rejoués en parallèle (processus fils par « fork » : ils héritent du monde en cours, ne font que du numpy)
+
+
 def rank(x): r = np.empty(len(x)); r[np.argsort(x)] = np.arange(len(x)); return r
 def spear(x, y): return float(np.corrcoef(rank(x), rank(y))[0, 1]) if (np.std(x) > 1e-9 and np.std(y) > 1e-9) else np.nan
 
@@ -37,7 +41,7 @@ def main():
     p = argparse.ArgumentParser(); p.add_argument("--ckpt", required=True); p.add_argument("--pred", default=""); p.add_argument("--n_ep", type=int, default=20); p.add_argument("--steps", type=int, default=120)
     p.add_argument("--n_exec", type=int, default=4, help="gestes joués avant de regarder et replanifier"); p.add_argument("--hh", type=int, default=16, help="longueur d'un plan, en gestes"); p.add_argument("--chunk", type=int, default=4, help="gestes par morceau (un geste tenu)")
     p.add_argument("--k", type=int, default=64, help="plans tirés à chaque regard (+ la suite du précédent + ne rien faire)"); p.add_argument("--easy", default=""); p.add_argument("--scene", default="")
-    p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--warm", type=int, default=4)
+    p.add_argument("--dmin", type=float, default=0.12); p.add_argument("--dmax", type=float, default=0.22); p.add_argument("--warm", type=int, default=4); p.add_argument("--proc", type=int, default=4, help="processus pour rejouer les plans (1 = à la suite)")
     p.add_argument("--gif", default=""); p.add_argument("--viz_ep", type=int, default=8); p.add_argument("--dev", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     a = p.parse_args(); dev = a.dev; t_ = time.time(); log = lambda s_: print(s_, flush=True); torch.manual_seed(0); torch.set_grad_enabled(False); PI = math.pi
     ck = torch.load(a.ckpt, map_location="cpu", weights_only=False); bras = int(ck["cfg"].get("bras", 0)); assert bras, "écrit pour le bébé au bras"
@@ -49,7 +53,7 @@ def main():
     VIe = torch.from_numpy(np.where((md == 0) & (fr == e))[0]).to(dev); ac = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     wkw = {k_: x for k_, x in cfg.get("wkw", {}).items() if k_ not in ("nohand", "same_col", "circ")}; we = {**wkw, "contour": 0.0, "chain": 0.0, "repos": 0.0, "p_out": 0.0, "p_parent": 0.0, "kick": 0.0, "obj_scale": float(wkw.get("obj_scale", 1.0))}
     gk = {**av_phase0.BRAS_KW, **we, "nobj": (1, 1), "nohand": True}; nch = a.hh // a.chunk; assert a.hh % a.chunk == 0 and a.warm + 1 + a.hh >= T
-    yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H
+    yy, xx = (np.mgrid[0:H, 0:H].astype(np.float32) + 0.5) / H; FAIL = [a.proc <= 1]
 
     # ---- CONTRÔLE : mon dessin du bras redonne-t-il l'image de la fabrique ? ----
     hold = {}
@@ -62,9 +66,9 @@ def main():
     log(f"PLANIFIER AU BRAS, VRAI MONDE : plans de {a.hh} gestes en {nch} morceaux de {a.chunk}, {a.k} plans + la suite du précédent + « ne rien faire », {a.n_exec} gestes joués puis il replanifie ; note = cases de l'œil gelé, dernière image du plan contre la même image avec l'objet au but (même bras)")
 
     def note(W, g, ang0, C):                                            # W : les films joués de chaque plan -> (K,) écart avec « l'objet au but, mon bras pareil »
-        ks = ("X", "XNH", "A", "TOUCH", "PROP", "CMD"); b0 = {k_: np.concatenate([w[k_][:, -T:] for w in W]) for k_ in ks}; bg = {k_: x.copy() for k_, x in b0.items()}
+        ks = ("X", "XNH", "A", "TOUCH", "PROP", "CMD"); b0 = {k_: np.concatenate([w[k_] for w in W]) for k_ in ks}; bg = {k_: x.copy() for k_, x in b0.items()}
         go = C["cols"][0] * shape_alpha(C["kind"][0], C["s"][0], ang0, g[0], g[1], xx, yy, H)[..., None]
-        for n_, w in enumerate(W): bg["X"][n_, e] = draw_arm(go, C["S"], w["ELBOW"][0, -1].astype(np.float64), w["HAND"][0, -1].astype(np.float64), C["hw"], C["Rh"], xx, yy); bg["XNH"][n_, e] = go
+        for n_, w in enumerate(W): bg["X"][n_, e] = draw_arm(go, C["S"], w["E1"], w["H1"], C["hw"], C["Rh"], xx, yy); bg["XNH"][n_, e] = go
         out = []
         for b in (b0, bg):
             bt = to_torch(to_np([b])); zs = []
@@ -94,6 +98,16 @@ def main():
             def init2(C2): q = init(C2); e2["C"] = C2; return q
             sv = (E["ok"], E["g"], E["C"]); w = gen_bras_stage(1, "0e", a.warm + 1 + n0 + len(cand), H, seed=50_000 + ep, init=init2, pilot=lambda t, C2: np.zeros(2) if t - a.warm - 1 < 0 else (past[t - a.warm - 1] if t - a.warm - 1 < n0 else cand[t - a.warm - 1 - n0]), **gk)
             E["ok"], E["g"], E["C"] = sv; return w
+        def job(n_):                                                    # un plan joué dans le vrai monde -> seulement ce qui sert (les T dernières images et les instruments)
+            tl = E["tl"]; w = sim(E["cand"][n_]); o = {k_: w[k_][:, -T:].copy() for k_ in ("X", "XNH", "A", "TOUCH", "PROP", "CMD")}
+            o.update(E1=w["ELBOW"][0, -1].astype(np.float64), H1=w["HAND"][0, -1].astype(np.float64), P1=w["POS"][0, -1, 0].astype(np.float64), Ptl=w["POS"][0, tl, 0].copy(), tc=bool(np.abs(w["TOUCH"][0, tl + 1:]).sum() > 0)); return o
+        def sims(cand, tl):
+            global _JOB; E["cand"], E["tl"] = cand, tl; _JOB = job
+            if not FAIL[0]:
+                try:
+                    with mp.get_context("fork").Pool(a.proc) as pool: return pool.map_async(_run, range(len(cand))).get(timeout=240)
+                except Exception as ex: FAIL[0] = True; log(f"   (plans en parallèle impossibles : {type(ex).__name__} {ex} -> à la suite)")
+            return [job(n_) for n_ in range(len(cand))]
         def tirer(C):
             Lr = C["L1"] + C["L2"]; ph = rng.uniform(0, 2 * PI, (a.k, nch)); sp = np.where(rng.random((a.k, nch)) < 0.15, 0.0, np.exp(rng.uniform(math.log(0.006), math.log(0.1), (a.k, nch))))
             cd = np.repeat(np.stack([sp * np.cos(ph) / Lr, sp * np.sin(ph) / C["L2"]], -1), a.chunk, 1); ex = [np.zeros((a.hh, 2))]
@@ -108,8 +122,8 @@ def main():
                 if E["gimg"] is None: E["gimg"] = C["cols"][0] * shape_alpha(C["kind"][0], C["s"][0], float(C["ANG"][i, tl, 0]), g[0], g[1], xx, yy, H)[..., None]
                 if mode == "plan_hasard": kc = int(rng.integers(a.k))
                 else:
-                    t1 = time.time(); W = [sim(c) for c in cand]; E["chk"] = max(E["chk"], float(np.abs(W[0]["POS"][0, tl, 0] - C["POS"][i, tl, 0]).max()) * H); t2 = time.time()
-                    dE = np.array([np.linalg.norm(w["POS"][0, -1, 0] - g) for w in W]) * H; mv = np.array([np.linalg.norm(w["POS"][0, -1, 0] - P0) for w in W]) * H; tc = np.array([np.abs(w["TOUCH"][0, tl + 1:]).sum() > 0 for w in W])
+                    t1 = time.time(); W = sims(cand, tl); E["chk"] = max(E["chk"], max(float(np.abs(w["Ptl"] - C["POS"][i, tl, 0]).max()) for w in W) * H); t2 = time.time()
+                    dE = np.array([np.linalg.norm(w["P1"] - g) for w in W]) * H; mv = np.array([np.linalg.norm(w["P1"] - P0) for w in W]) * H; tc = np.array([w["tc"] for w in W])
                     nt = note(W, g, float(C["ANG"][i, tl, 0]), C); kc = int(nt.argmin()) if mode == "note" else int((dE + 1e-3 * rng.random(len(dE))).argmin()); m_ = mv > 0.5; u = lambda q: q / (np.linalg.norm(q) + 1e-9)
                     E["logs"].append(dict(j=j, d=d0, acc=spear(nt, dE), accm=spear(nt[m_], dE[m_]) if m_.sum() >= 8 else np.nan, gain=d0 - dE[kc], best=d0 - dE.min(), moy=d0 - dE.mean(), touche=float(tc.mean()), ctouche=float(tc[kc]), bouge=float(m_.mean()), cbouge=float(m_[kc]),
                                           rien=float(kc == a.k), suite=float(kc == a.k + 1), side=float(u(P0 - h0) @ u(g - P0)), gap=float(np.linalg.norm(P0 - h0)) * H, ts=t2 - t1, tn=time.time() - t2))
