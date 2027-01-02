@@ -80,10 +80,10 @@ def main():
     def episode(ep, mode):                                              # mode : hasard / plan_hasard / note / oracle
         E = dict(ok=False, plan=None, k=0, past=[], logs=[], g=None, gimg=None, C=None, chk=0.0); rng = np.random.default_rng(40_000 + ep)
         def init(C):
-            r2 = np.random.default_rng(30_000 + ep); Lr = C["L1"] + C["L2"]; rc, Rh, S = float(C["rc"][0]), C["Rh"], C["S"]; off = {"derriere": 0.0, "cote": PI / 2, "devant": PI}.get(a.easy); sd = a.scene == "droite"; E["C"] = C
+            r2 = np.random.default_rng(30_000 + ep); Lr = C["L1"] + C["L2"]; rc, Rh, S = float(C["rc"][0]), C["Rh"], C["S"]; off = {"derriere": 0.0, "cote": PI / 2, "devant": PI}.get(a.easy); sd = a.scene in ("droite", "haut"); ht = a.scene == "haut"; E["C"] = C
             if sd and abs(C["qc0"] + PI / 2) > 1e-6: return C["q"]
             for _ in range(5000):
-                P = np.array([r2.uniform(0.22, 0.42), r2.uniform(0.30, 0.60)]) if sd else r2.uniform(0.25, 0.75, 2); a_ = r2.uniform(-0.2, 0.2) if sd else r2.uniform(0, 2 * PI); g = P + r2.uniform(a.dmin, a.dmax) * np.array([math.cos(a_), math.sin(a_)])
+                P = np.array([r2.uniform(0.35, 0.65), r2.uniform(0.45, 0.65)]) if ht else np.array([r2.uniform(0.22, 0.42), r2.uniform(0.30, 0.60)]) if sd else r2.uniform(0.25, 0.75, 2); a_ = -PI / 2 + r2.uniform(-0.2, 0.2) if ht else r2.uniform(-0.2, 0.2) if sd else r2.uniform(0, 2 * PI)   # « haut » (2 janv. 2027) : objet au milieu, but AU-DESSUS : pousser vers le haut, le geste naturel d'un bras qui entre par le bas; g = P + r2.uniform(a.dmin, a.dmax) * np.array([math.cos(a_), math.sin(a_)])
                 if np.linalg.norm(P - S) > Lr - rc - 0.12 or not np.all((g > 0.15) & (g < 0.85)) or np.linalg.norm(g - S) > Lr - 0.05: continue
                 b_ = a_ + PI + off * r2.choice([-1.0, 1.0]) if off is not None else r2.uniform(0, 2 * PI)
                 if a.easy == "bas": b_ = PI / 2 + r2.uniform(-0.3, 0.3); off = 0.0
